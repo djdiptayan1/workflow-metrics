@@ -5,7 +5,7 @@ FROM dhi.io/node:24-alpine3.23-dev AS builder
 WORKDIR /app
 
 # Enable corepack and activate specific pnpm version
-RUN corepack enable && corepack prepare pnpm@10.30.2 --activate
+RUN corepack enable && corepack prepare pnpm@10.34.6 --activate
 
 # Copy lockfiles and config first for cache efficiency
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./

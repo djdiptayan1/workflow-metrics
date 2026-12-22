@@ -1,5 +1,5 @@
 import { redirect } from '@sveltejs/kit';
-import { env } from '$env/dynamic/public';
+import * as env from '$app/env/public';
 import type { RequestHandler } from './$types';
 
 /** Allow only same-origin paths (no protocol-relative or external URLs). */
@@ -46,8 +46,9 @@ export const GET: RequestHandler = async ({ url, locals, cookies }) => {
 		const oauthUrl = new URL(data.url);
 		const publicSupabaseUrl = new URL(env.PUBLIC_SUPABASE_URL);
 		oauthUrl.protocol = publicSupabaseUrl.protocol;
-		oauthUrl.host = publicSupabaseUrl.host;
-		throw redirect(302, oauthUrl.toString());
+		oauthUrl.hostname = publicSupabaseUrl.hostname;
+		oauthUrl.port = publicSupabaseUrl.port;
+		throw redirect(302, oauthUrl.toString(), { external: [publicSupabaseUrl.origin] });
 	}
 
 	throw redirect(303, '/auth/login?error=oauth_failed');

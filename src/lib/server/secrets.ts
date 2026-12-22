@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { env } from '$env/dynamic/private';
+import * as env from '$app/env/private';
 import { createSupabaseAdminClient } from '$lib/server/supabase';
 
 const CIPHER = 'aes-256-gcm';
