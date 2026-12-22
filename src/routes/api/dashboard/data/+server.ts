@@ -17,6 +17,10 @@ import {
 	getAllTimeImportCheckpoint,
 	getDashboardSnapshot,
 	getWorkflowRuns,
+	getWorkflowSourceUpdatedAt,
+	setWorkflowSourceUpdatedAt,
+	getDashboardRefreshState,
+	setDashboardRefreshFailed,
 	markReconciled,
 	reconciliationDue,
 	releaseSyncLock,
@@ -32,7 +36,7 @@ import { calculateActionsCostEstimate } from '$lib/actions-cost';
 import { getGitHubOwnerPlan } from '$lib/server/github-billing-context';
 import type { RequestHandler } from './$types';
 
-type SyncMode = 'none' | 'cached-runs' | 'cold' | 'incremental' | 'reconcile' | 'locked';
+type SyncMode = 'none' | 'cold' | 'incremental' | 'reconcile' | 'locked';
 const ALL_TIME_PAGES_PER_REQUEST = 75;
 const ALL_TIME_PAGE_OVERLAP = 2;
 
@@ -62,25 +66,25 @@ function parseLookback(value: string | null): ActionsLookback {
 
 function createdFilter(days: number | null): string | undefined {
 	if (days === null) return undefined;
-	return `>=${new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10)}`;
+	return `>=${new Date(Date.now() - days * 86_400_000).toISOString()}`;
 }
 
 async function syncDashboard(
 	context: DashboardContext,
 	callbacks: SyncCallbacks = {},
-	forceCachedRuns = false
+	reconcile = true,
+	token?: string,
+	signal?: AbortSignal
 ): Promise<{ data: DashboardData; sync: SyncMode }> {
 	const { userId, owner, repo, lookback, averageDurationWindow, days, doraWorkflowIds, octokit } =
 		context;
+	const sourceUpdatedAt = new Date().toISOString();
 	const cachedRuns = await getWorkflowRuns(userId, owner, repo, lookback);
-	const due = cachedRuns.length > 0 && (await reconciliationDue(userId, owner, repo, lookback));
+	const due = reconcile && (await reconciliationDue(userId, owner, repo, lookback));
 	let runs: GitHubWorkflowRun[] | undefined;
 	let sync: SyncMode;
 
-	if (cachedRuns.length > 0 && forceCachedRuns) {
-		runs = cachedRuns;
-		sync = 'cached-runs';
-	} else if (cachedRuns.length > 0 && !due) {
+	if (!due) {
 		runs = await fetchIncrementalWorkflowRunsForRepo(
 			octokit,
 			owner,
@@ -115,7 +119,17 @@ async function syncDashboard(
 		'workflow-runtime'
 	);
 
+	signal?.throwIfAborted();
+	if (token && !(await renewSyncLock(userId, owner, repo, lookback, token))) {
+		throw new Error('Refresh lock ownership lost');
+	}
+	signal?.throwIfAborted();
 	await storeWorkflowRuns(userId, owner, repo, lookback, fetchedRuns);
+	signal?.throwIfAborted();
+	if (token && !(await renewSyncLock(userId, owner, repo, lookback, token))) {
+		throw new Error('Refresh lock ownership lost');
+	}
+	signal?.throwIfAborted();
 	await setDashboardSnapshot(
 		userId,
 		owner,
@@ -123,8 +137,10 @@ async function syncDashboard(
 		lookback,
 		averageDurationWindow,
 		data,
-		doraWorkflowIds
+		doraWorkflowIds,
+		sourceUpdatedAt
 	);
+	await setWorkflowSourceUpdatedAt(userId, owner, repo, lookback, sourceUpdatedAt);
 	if (sync === 'cold' || sync === 'reconcile') await markReconciled(userId, owner, repo, lookback);
 	return { data, sync };
 }
@@ -139,11 +155,16 @@ interface AllTimeChunkResult {
 async function syncAllTimeChunk(
 	context: DashboardContext,
 	token: string,
-	callbacks: SyncCallbacks = {}
+	callbacks: SyncCallbacks = {},
+	signal?: AbortSignal
 ): Promise<AllTimeChunkResult> {
+	signal?.throwIfAborted();
+	if (!(await renewSyncLock(context.userId, context.owner, context.repo, 'all', token))) {
+		throw new Error('Import lock ownership lost');
+	}
+	signal?.throwIfAborted();
 	let checkpoint = await getAllTimeImportCheckpoint(context.userId, context.owner, context.repo);
 	if (!checkpoint) {
-		await clearWorkflowRunIndexes(context.userId, context.owner, context.repo, 'all');
 		checkpoint = {
 			nextPage: 1,
 			expectedRuns: 0,
@@ -151,9 +172,14 @@ async function syncAllTimeChunk(
 			startedAt: new Date().toISOString(),
 			passes: 0
 		};
+		await setAllTimeImportCheckpoint(context.userId, context.owner, context.repo, checkpoint);
+		await clearWorkflowRunIndexes(context.userId, context.owner, context.repo, 'all');
 	}
 
-	await renewSyncLock(context.userId, context.owner, context.repo, 'all', token);
+	signal?.throwIfAborted();
+	if (!(await renewSyncLock(context.userId, context.owner, context.repo, 'all', token))) {
+		throw new Error('Import lock ownership lost');
+	}
 	const startedAt = Date.now();
 	const chunk = await fetchWorkflowRunPageChunk(
 		context.octokit,
@@ -163,9 +189,14 @@ async function syncAllTimeChunk(
 		ALL_TIME_PAGES_PER_REQUEST,
 		(fetched, total, page) => {
 			callbacks.onFetchProgress?.(Math.min(checkpoint.importedRuns + fetched, total), total, page);
-			void renewSyncLock(context.userId, context.owner, context.repo, 'all', token);
-		}
+		},
+		signal
 	);
+	signal?.throwIfAborted();
+	if (!(await renewSyncLock(context.userId, context.owner, context.repo, 'all', token))) {
+		throw new Error('Import lock ownership lost');
+	}
+	signal?.throwIfAborted();
 	let importedRuns = await appendWorkflowRuns(
 		context.userId,
 		context.owner,
@@ -199,8 +230,15 @@ async function syncAllTimeChunk(
 		context.owner,
 		context.repo,
 		1,
-		ALL_TIME_PAGE_OVERLAP
+		ALL_TIME_PAGE_OVERLAP,
+		undefined,
+		signal
 	);
+	signal?.throwIfAborted();
+	if (!(await renewSyncLock(context.userId, context.owner, context.repo, 'all', token))) {
+		throw new Error('Import lock ownership lost');
+	}
+	signal?.throwIfAborted();
 	importedRuns = await appendWorkflowRuns(
 		context.userId,
 		context.owner,
@@ -245,6 +283,11 @@ async function syncAllTimeChunk(
 		context.plan,
 		'workflow-runtime'
 	);
+	signal?.throwIfAborted();
+	if (!(await renewSyncLock(context.userId, context.owner, context.repo, 'all', token))) {
+		throw new Error('Import lock ownership lost');
+	}
+	signal?.throwIfAborted();
 	await setDashboardSnapshot(
 		context.userId,
 		context.owner,
@@ -252,7 +295,15 @@ async function syncAllTimeChunk(
 		'all',
 		context.averageDurationWindow,
 		data,
-		context.doraWorkflowIds
+		context.doraWorkflowIds,
+		checkpoint.startedAt
+	);
+	await setWorkflowSourceUpdatedAt(
+		context.userId,
+		context.owner,
+		context.repo,
+		'all',
+		checkpoint.startedAt
 	);
 	await markReconciled(context.userId, context.owner, context.repo, 'all');
 	await clearAllTimeImportCheckpoint(context.userId, context.owner, context.repo);
@@ -305,7 +356,11 @@ export const GET: RequestHandler = async ({ url, locals, request }) => {
 	const freshnessMs = refreshInterval === 'realtime' ? 0 : Number(refreshInterval) * 60_000;
 
 	let snapshot;
+	const observing = url.searchParams.get('refresh') === 'observe';
+	// Read status first: an idle state must be paired with the already-published snapshot.
+	let refreshState: 'running' | 'failed' | 'idle' = 'idle';
 	try {
+		if (observing) refreshState = await getDashboardRefreshState(user.id, owner, repo, lookback);
 		snapshot = await getDashboardSnapshot(
 			user.id,
 			owner,
@@ -320,6 +375,40 @@ export const GET: RequestHandler = async ({ url, locals, request }) => {
 		return unavailable();
 	}
 
+	const respond = (data: DashboardData, cache: 'fresh' | 'stale' | 'miss', sync: SyncMode) =>
+		json(data, {
+			headers: {
+				'Cache-Control': 'private, no-store',
+				'X-Data-Cache': cache,
+				'X-Data-Sync': sync,
+				...(snapshot && cache !== 'miss'
+					? {
+							'X-Data-Snapshot-At': snapshot.fetchedAt,
+							'X-Data-Source-Updated-At': snapshot.sourceUpdatedAt
+						}
+					: {}),
+				'X-Data-Refresh': cache === 'stale' ? (sync === 'locked' ? 'running' : 'started') : 'idle',
+				...(cache === 'stale' ? { 'X-Data-Stale': 'true', 'Retry-After': '2' } : {})
+			}
+		});
+
+	if (!observing && snapshot && !snapshot.isStale)
+		return respond(snapshot.dashboardData, 'fresh', 'none');
+
+	if (observing) {
+		if (!snapshot) return importPending(0, 0);
+		return json(snapshot.dashboardData, {
+			headers: {
+				'Cache-Control': 'private, no-store',
+				'X-Data-Stale': String(snapshot.isStale),
+				'X-Data-Snapshot-At': snapshot.fetchedAt,
+				'X-Data-Source-Updated-At': snapshot.sourceUpdatedAt,
+				'X-Data-Refresh': refreshState,
+				'Retry-After': '2'
+			}
+		});
+	}
+
 	const octokit = createOctokit(githubAccessToken);
 	const context: DashboardContext = {
 		userId: user.id,
@@ -331,61 +420,68 @@ export const GET: RequestHandler = async ({ url, locals, request }) => {
 		doraWorkflowIds,
 		octokit,
 		visibility: repository.is_private ? 'private' : 'public',
-		plan: await getGitHubOwnerPlan(octokit, owner)
+		plan: 'unknown'
 	};
-	const respond = (data: DashboardData, cache: 'fresh' | 'stale' | 'miss', sync: SyncMode) =>
-		json(data, {
-			headers: {
-				'X-Data-Cache': cache,
-				'X-Data-Sync': sync,
-				...(cache === 'stale' ? { 'X-Data-Stale': 'true' } : {})
-			}
-		});
-
-	if (snapshot && !snapshot.isStale) return respond(snapshot.dashboardData, 'fresh', 'none');
-
-	if (snapshot?.isStale) {
-		const token = await acquireSyncLock(user.id, owner, repo, lookback).catch(() => null);
-		if (token) {
-			const refresh = (
-				lookback === 'all' ? syncAllTimeChunk(context, token) : syncDashboard(context)
-			)
-				.catch((cause) => console.warn('[api/dashboard/data] Background refresh failed', cause))
-				.finally(() => releaseSyncLock(user.id, owner, repo, lookback, token).catch(() => {}));
-			if (env.VERCEL) waitUntil(refresh);
-			else void refresh;
-		}
-		return respond(snapshot.dashboardData, 'stale', token ? 'incremental' : 'locked');
-	}
 
 	const token = await acquireSyncLock(user.id, owner, repo, lookback).catch(() => null);
 	if (!token) {
-		if (lookback === 'all') {
-			const checkpoint = await getAllTimeImportCheckpoint(user.id, owner, repo).catch(() => null);
-			return importPending(checkpoint?.importedRuns ?? 0, checkpoint?.expectedRuns ?? 0);
-		}
-		return unavailable();
+		if (snapshot) return respond(snapshot.dashboardData, 'stale', 'locked');
+		return lookback === 'all' ? importPending(0, 0) : unavailable();
+	}
+	const needsAllTimeReconciliation = async () => {
+		if (lookback !== 'all') return false;
+		const checkpoint = await getAllTimeImportCheckpoint(user.id, owner, repo);
+		const source = await getWorkflowSourceUpdatedAt(user.id, owner, repo, lookback);
+		return (
+			checkpoint !== null || !source || (await reconciliationDue(user.id, owner, repo, lookback))
+		);
+	};
+	if (snapshot?.isStale) {
+		const refresh = (async () => {
+			const signal = AbortSignal.timeout(60_000);
+			context.octokit = createOctokit(githubAccessToken, signal);
+			const allTimeReconciliation = await needsAllTimeReconciliation();
+			context.plan = await getGitHubOwnerPlan(context.octokit, owner);
+			if (!allTimeReconciliation)
+				return syncDashboard(context, {}, lookback !== 'all', token, signal);
+			// A timed-out pass leaves its checkpoint for the next visit.
+			while (!signal.aborted) {
+				const result = await syncAllTimeChunk(context, token, {}, signal);
+				if (result.complete) return result;
+			}
+		})()
+			.catch(async (cause) => {
+				console.warn('[api/dashboard/data] Background refresh failed', cause);
+				await setDashboardRefreshFailed(user.id, owner, repo, lookback);
+			})
+			.finally(() => releaseSyncLock(user.id, owner, repo, lookback, token).catch(() => {}));
+		if (env.VERCEL) waitUntil(refresh);
+		else void refresh;
+		return respond(snapshot.dashboardData, 'stale', 'incremental');
 	}
 
-	const cachedRuns = await getWorkflowRuns(user.id, owner, repo, lookback).catch(() => []);
-	const forceCachedRuns = cachedRuns.length > 0;
-	if (request.headers.get('Accept') === 'text/event-stream') {
-		return streamDashboard(context, token, forceCachedRuns);
-	}
-
+	let streaming = false;
 	try {
-		if (lookback === 'all') {
+		const allTimeReconciliation = await needsAllTimeReconciliation();
+		context.plan = await getGitHubOwnerPlan(octokit, owner);
+		if (request.headers.get('Accept') === 'text/event-stream') {
+			streaming = true;
+			return streamDashboard(context, token, allTimeReconciliation);
+		}
+		if (allTimeReconciliation) {
 			const result = await syncAllTimeChunk(context, token);
 			return result.complete && result.data
 				? respond(result.data, 'miss', 'cold')
 				: importPending(result.importedRuns, result.expectedRuns);
 		}
-		const result = await syncDashboard(context, {}, forceCachedRuns);
+		const result = await syncDashboard(context, {}, lookback !== 'all', token);
 		return respond(result.data, 'miss', result.sync);
 	} catch (cause) {
 		return handleGitHubError(cause);
 	} finally {
-		await releaseSyncLock(user.id, owner, repo, lookback, token).catch(() => {});
+		if (!streaming) {
+			await releaseSyncLock(user.id, owner, repo, lookback, token).catch(() => {});
+		}
 	}
 };
 
@@ -403,7 +499,7 @@ type SseEvent =
 function streamDashboard(
 	context: DashboardContext,
 	token: string,
-	forceCachedRuns: boolean
+	allTimeReconciliation: boolean
 ): Response {
 	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
 	const writer = writable.getWriter();
@@ -418,7 +514,7 @@ function streamDashboard(
 
 	void (async () => {
 		try {
-			if (context.lookback === 'all') {
+			if (allTimeReconciliation) {
 				const result = await syncAllTimeChunk(context, token, {
 					onFetchProgress: (fetched, total, page) => {
 						writeProgress({
@@ -457,7 +553,8 @@ function streamDashboard(
 						writeProgress({ event: 'progress', data: { phase: 'computing' } });
 					}
 				},
-				forceCachedRuns
+				context.lookback !== 'all',
+				token
 			);
 			await write({ event: 'complete', data: result.data });
 		} catch (cause) {
@@ -483,7 +580,7 @@ function streamDashboard(
 			'Cache-Control': 'no-cache',
 			Connection: 'keep-alive',
 			'X-Data-Cache': 'miss',
-			'X-Data-Sync': forceCachedRuns ? 'cached-runs' : 'cold'
+			'X-Data-Sync': 'cold'
 		}
 	});
 }
