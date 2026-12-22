@@ -709,6 +709,21 @@ describe('fetchAllSingleWorkflowRuns', () => {
 });
 
 describe('fetchJobsForRun', () => {
+	it('collects every jobs page and rejects instead of returning a partial sample', async () => {
+		const octokit = createOctokit('test-token');
+		const jobs = Array.from({ length: 100 }, (_, id) => ({ id }) as GitHubJob);
+		const request = vi.mocked(octokit.rest.actions.listJobsForWorkflowRun);
+		request
+			.mockResolvedValueOnce({ data: { jobs } } as never)
+			.mockResolvedValueOnce({ data: { jobs: [{ id: 101 }] } } as never);
+		expect(await fetchJobsForRun(octokit, 'owner', 'repo', 123)).toHaveLength(101);
+		expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 }));
+		request
+			.mockResolvedValueOnce({ data: { jobs } } as never)
+			.mockRejectedValueOnce(new Error('page failed'));
+		await expect(fetchJobsForRun(octokit, 'owner', 'repo', 123)).rejects.toThrow('page failed');
+	});
+
 	it('fetches jobs for a workflow run', async () => {
 		const mockJobs: GitHubJob[] = [{ id: 1, name: 'build', status: 'completed' } as GitHubJob];
 		const octokit = createOctokit('test-token');
@@ -722,12 +737,33 @@ describe('fetchJobsForRun', () => {
 			owner: 'owner',
 			repo: 'repo',
 			run_id: 123,
-			per_page: 100
+			per_page: 100,
+			page: 1
 		});
 	});
 });
 
 describe('fetchWorkflowFileCommits', () => {
+	it('collects every commit page and propagates cancellation on later pages', async () => {
+		const octokit = createOctokit('test-token');
+		const commits = Array.from({ length: 100 }, (_, id) => ({
+			sha: String(id),
+			commit: { message: 'Workflow change', committer: { date: '2026-01-01T00:00:00Z' } }
+		}));
+		const request = vi.mocked(octokit.rest.repos.listCommits);
+		request
+			.mockResolvedValueOnce({ data: commits } as never)
+			.mockResolvedValueOnce({ data: [commits[0]] } as never);
+		expect(await fetchWorkflowFileCommits(octokit, 'owner', 'repo', new Date(0))).toHaveLength(101);
+		expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 }));
+		const aborted = new Error('cancelled');
+		aborted.name = 'AbortError';
+		request.mockResolvedValueOnce({ data: commits } as never).mockRejectedValueOnce(aborted);
+		await expect(fetchWorkflowFileCommits(octokit, 'owner', 'repo', new Date(0))).rejects.toBe(
+			aborted
+		);
+	});
+
 	it('fetches commits for workflow files', async () => {
 		const mockCommits = [
 			{
@@ -851,6 +887,265 @@ describe('build observation timestamps', () => {
 });
 
 describe('buildDashboardData', () => {
+	describe('outcome populations, recovery episodes and comparisons', () => {
+		beforeEach(() => {
+			vi.useFakeTimers();
+			vi.setSystemTime(new Date('2026-07-18T12:00:00Z'));
+		});
+		afterEach(() => vi.useRealTimers());
+
+		const run = (
+			id: number,
+			end: number,
+			conclusion: GitHubWorkflowRun['conclusion'],
+			workflowId = 1,
+			branch: string | null = 'main'
+		) =>
+			({
+				id,
+				workflow_id: workflowId,
+				name: 'CI',
+				status: 'completed',
+				conclusion,
+				head_branch: branch,
+				created_at: new Date(end - 60_000).toISOString(),
+				run_started_at: new Date(end - 60_000).toISOString(),
+				updated_at: new Date(end).toISOString(),
+				effective_completed_at: new Date(end).toISOString(),
+				timing_quality: 'original'
+			}) as GitHubWorkflowRun;
+
+		function client() {
+			const octokit = createOctokit('test-token');
+			vi.mocked(octokit.rest.actions.listRepoWorkflows).mockResolvedValue({
+				data: { workflows: [] }
+			} as never);
+			vi.mocked(octokit.rest.repos.listCommits).mockResolvedValue({ data: [] } as never);
+			return octokit;
+		}
+
+		it('classifies all failure outcomes consistently without counting neutral, cancelled or pending runs as failures', async () => {
+			const conclusions = [
+				'success',
+				'failure',
+				'timed_out',
+				'action_required',
+				'startup_failure',
+				'neutral',
+				'skipped',
+				'cancelled'
+			] as const;
+			const runs = conclusions.map((conclusion, index) =>
+				run(index, Date.now() - (index + 1) * 120_000, conclusion)
+			);
+			runs.push({ ...run(99, Date.now() - 120_000, null), status: 'in_progress' });
+			const result = await buildDashboardData(client(), 'owner', 'repo', {
+				cachedRuns: runs,
+				days: 7
+			});
+			expect(result.successRate).toBe(20);
+			expect(result.workflowMetrics[0]).toMatchObject({
+				successCount: 1,
+				failureCount: 4,
+				skippedCount: 2,
+				cancelledCount: 1,
+				successRate: 20,
+				failureRate: 80,
+				skipRate: 25
+			});
+			expect(result.totalSkipped).toBe(2);
+			expect(result.skipRate).toBe(25);
+			expect(result.metricPopulation).toMatchObject({ executedRuns: 5, completedRuns: 8 });
+			expect(result.workflowMetrics[0].metricPopulation?.completedRuns).toBe(8);
+			expect(result.dora).toMatchObject({
+				basis: 'ci-workflow-proxy',
+				executedRuns: 5,
+				changeFailureRate: 80
+			});
+			expect(result.runTrend.reduce((sum, day) => sum + day.failure, 0)).toBe(4);
+			expect(result.runTrend.reduce((sum, day) => sum + day.skipped, 0)).toBe(2);
+			expect(result.wastedMinutes).toBe(5);
+		});
+
+		it.each(['pending', 'skipped'] as const)(
+			'exposes the skip denominator for %s-only dashboard and workflow history',
+			async (outcome) => {
+				const octokit = client();
+				vi.mocked(octokit.rest.actions.listRepoWorkflows).mockResolvedValue({
+					data: { workflows: [{ id: 1, name: 'CI', path: 'dynamic/ci.yml' }] }
+				} as never);
+				vi.mocked(octokit.rest.actions.listJobsForWorkflowRun).mockResolvedValue({
+					data: { jobs: [], total_count: 0 }
+				} as never);
+				const cachedRuns = [
+					{
+						...run(1, Date.now() - 60_000, outcome === 'skipped' ? 'skipped' : null),
+						status: outcome === 'skipped' ? 'completed' : 'in_progress'
+					} as GitHubWorkflowRun
+				];
+				const dashboard = await buildDashboardData(octokit, 'owner', 'repo', {
+					cachedRuns,
+					days: 7
+				});
+				const detail = await buildWorkflowDetailData(octokit, 'owner', 'repo', 1, {
+					cachedRuns,
+					days: 7
+				});
+				for (const metrics of [dashboard, dashboard.workflowMetrics[0], detail.metrics]) {
+					expect(metrics.metricPopulation).toMatchObject({
+						executedRuns: 0,
+						completedRuns: outcome === 'skipped' ? 1 : 0
+					});
+					expect(metrics.skipRate).toBe(outcome === 'skipped' ? 100 : 0);
+				}
+			}
+		);
+
+		it('pairs the first failure of an episode only with a success of the same workflow and branch', async () => {
+			const start = Date.now() - 12 * 3_600_000;
+			const hour = 3_600_000;
+			const runs = [
+				run(1, start, 'failure'),
+				run(2, start + hour, 'success', 2),
+				run(3, start + 2 * hour, 'success', 1, 'other'),
+				run(4, start + 3 * hour, 'timed_out'),
+				run(5, start + 4 * hour, 'neutral'),
+				run(6, start + 5 * hour, 'success'),
+				run(7, start + 6 * hour, 'action_required'),
+				run(8, start + 8 * hour, 'success'),
+				run(9, start + 9 * hour, 'startup_failure', 1, 'unrecovered'),
+				run(10, start + 10 * hour, 'failure', 1, null),
+				run(11, start + 11 * hour, 'success', 1, null)
+			];
+			const result = await buildDashboardData(client(), 'owner', 'repo', {
+				cachedRuns: runs,
+				days: 7
+			});
+			expect(result.dora?.recoveryEpisodes).toBe(2);
+			expect(result.dora?.meanTimeToRecoveryMs).toBe(3.5 * hour);
+		});
+
+		it('labels a mixture of commit and trigger lead times without claiming a pure commit measure', async () => {
+			const rows = [
+				run(1, Date.now() - 60_000, 'success'),
+				{
+					...run(2, Date.now() - 120_000, 'success'),
+					head_commit: { timestamp: new Date(Date.now() - 180_000).toISOString() }
+				}
+			];
+			const result = await buildDashboardData(client(), 'owner', 'repo', {
+				cachedRuns: rows,
+				days: 7
+			});
+			expect(result.dora).toMatchObject({
+				leadTimeSamples: 2,
+				leadTimeBasis: 'mixed',
+				leadTimeFromCommit: false
+			});
+		});
+
+		it('distinguishes an empty population from an observed zero success rate', async () => {
+			const empty = await buildDashboardData(client(), 'owner', 'repo', {
+				cachedRuns: [],
+				days: 7
+			});
+			expect(empty.metricPopulation).toEqual({
+				executedRuns: 0,
+				completedRuns: 0,
+				durationSamples: 0
+			});
+			expect(empty.dora).toMatchObject({
+				executedRuns: 0,
+				leadTimeSamples: 0,
+				leadTimeBasis: 'unavailable',
+				recoveryEpisodes: 0,
+				meanTimeToRecoveryMs: null
+			});
+			expect(empty.comparison?.current.successRate).toBeNull();
+			expect(empty.comparison?.delta.totalRunsPercent).toBeNull();
+			const failed = await buildDashboardData(client(), 'owner', 'repo', {
+				cachedRuns: [run(1, Date.now() - 60_000, 'failure')],
+				days: 7
+			});
+			expect(failed.successRate).toBe(0);
+			expect(failed.metricPopulation?.executedRuns).toBe(1);
+		});
+
+		for (const days of [7, 30, 90]) {
+			it(`partitions ${days} elapsed days into equal half-open intervals without fetching history`, async () => {
+				const octokit = client();
+				const to = Date.now();
+				const from = to - days * 86_400_000;
+				const midpoint = from + (days * 86_400_000) / 2;
+				const rows = [
+					run(1, from + 60_000, 'failure'),
+					run(2, midpoint + 60_000, 'success'),
+					run(3, midpoint + 120_000, 'success'),
+					run(4, to + 60_000, 'success'),
+					run(5, to + 60_001, 'failure')
+				];
+				const result = await buildDashboardData(octokit, 'owner', 'repo', {
+					cachedRuns: rows,
+					days
+				});
+				expect(result.comparison).toMatchObject({
+					basis: 'selected-window-halves',
+					coverage: 'available-window',
+					previous: {
+						from: new Date(from).toISOString(),
+						to: new Date(midpoint).toISOString(),
+						totalRuns: 1,
+						successRate: 0
+					},
+					current: {
+						from: new Date(midpoint).toISOString(),
+						to: new Date(to).toISOString(),
+						totalRuns: 2,
+						successRate: 100
+					},
+					delta: {
+						totalRunsPercent: 100,
+						successRatePoints: 100,
+						avgDurationPercent: 0,
+						totalMinutesPercent: 100
+					}
+				});
+				expect(result.totalRuns).toBe(3);
+				expect(result.successRate).toBe(66.7);
+				expect(result.totalMinutes30d).toBe(3);
+				expect(result.runTrend.reduce((sum, day) => sum + day.total, 0)).toBe(3);
+				expect(result.comparison!.previous.totalRuns + result.comparison!.current.totalRuns).toBe(
+					result.totalRuns
+				);
+				expect(octokit.rest.actions.listWorkflowRunsForRepo).not.toHaveBeenCalled();
+			});
+		}
+
+		it.each([false, true])(
+			'does not swallow optional commit cancellation (wrapped: %s)',
+			async (wrapped) => {
+				const octokit = client();
+				const aborted = new Error('cancelled');
+				aborted.name = 'AbortError';
+				const cause = wrapped ? new Error('request failed', { cause: aborted }) : aborted;
+				vi.mocked(octokit.rest.repos.listCommits).mockRejectedValue(cause);
+				await expect(
+					buildDashboardData(octokit, 'owner', 'repo', { cachedRuns: [], days: 7 })
+				).rejects.toBe(cause);
+			}
+		);
+
+		it('reports unavailable commit markers rather than a false complete empty result', async () => {
+			const octokit = client();
+			vi.mocked(octokit.rest.repos.listCommits).mockRejectedValue(new Error('denied'));
+			const result = await buildDashboardData(octokit, 'owner', 'repo', {
+				cachedRuns: [],
+				days: 7
+			});
+			expect(result.workflowFileCommitsStatus).toBe('unavailable');
+		});
+	});
+
 	describe('observation windows', () => {
 		const run = (id: number, createdAt: string, workflowId = 1) =>
 			({
@@ -925,7 +1220,10 @@ describe('buildDashboardData', () => {
 				const runs = [
 					run(1, '2026-07-11T11:59:59.999Z', 2),
 					run(2, '2026-07-11T12:00:00Z'),
-					run(3, '2026-07-11T12:00:00.001Z')
+					run(3, '2026-07-11T12:00:00.001Z'),
+					run(4, '2026-07-18T11:59:59.999Z'),
+					run(5, '2026-07-18T12:00:00.000Z', 3),
+					run(6, '2026-07-18T12:00:00.001Z', 4)
 				];
 				vi.mocked(octokit.rest.actions.listRepoWorkflows).mockResolvedValue({
 					data: { workflows: [] }
@@ -942,17 +1240,23 @@ describe('buildDashboardData', () => {
 					onRunsFetched
 				});
 
-				expect(result.totalRuns).toBe(2);
+				expect(result.totalRuns).toBe(3);
 				expect(result.workflowMetrics.map((workflow) => workflow.workflowId)).toEqual([1]);
-				expect(result.totalMinutes30d).toBe(2);
-				expect(result.dora?.deploymentFrequency.perWeek).toBe(2);
+				expect(result.totalMinutes30d).toBe(3);
+				expect(result.dora?.deploymentFrequency.perWeek).toBe(3);
+				expect(result.runTrend.reduce((sum, point) => sum + point.total, 0)).toBe(3);
+				expect(result.minutesTrend.reduce((sum, point) => sum + point.minutes, 0)).toBe(3);
+				expect(result.comparison!.previous.totalRuns + result.comparison!.current.totalRuns).toBe(
+					3
+				);
 				if (cached) expect(onRunsFetched).not.toHaveBeenCalled();
 				else
 					expect(onRunsFetched).toHaveBeenCalledWith([
+						expect.objectContaining({ id: 4 }),
 						expect.objectContaining({ id: 3 }),
 						expect.objectContaining({ id: 2 })
 					]);
-				expect(runs).toHaveLength(3);
+				expect(runs).toHaveLength(6);
 			});
 		}
 	});
@@ -995,6 +1299,10 @@ describe('buildDashboardData', () => {
 			});
 			expect(recentResult.avgDurationMs).toBe(10 * 60_000);
 			expect(recentResult.workflowMetrics[0].avgDurationMs).toBe(10 * 60_000);
+			expect(recentResult.workflowMetrics[0].metricPopulation).toMatchObject({
+				durationSamples: 150,
+				percentileSamples: 151
+			});
 
 			const fourteenDayResult = await buildDashboardData(octokit, 'owner', 'repo', {
 				cachedRuns: [
@@ -1006,6 +1314,10 @@ describe('buildDashboardData', () => {
 			});
 			expect(fourteenDayResult.avgDurationMs).toBe(20 * 60_000);
 			expect(fourteenDayResult.workflowMetrics[0].avgDurationMs).toBe(20 * 60_000);
+			expect(fourteenDayResult.workflowMetrics[0].metricPopulation).toMatchObject({
+				durationSamples: 1,
+				percentileSamples: 2
+			});
 		} finally {
 			vi.useRealTimers();
 		}
@@ -1076,6 +1388,7 @@ describe('buildDashboardData', () => {
 				workflow_id: 1,
 				status: 'completed',
 				conclusion: 'success',
+				created_at: new Date(Date.now() - 60_000).toISOString(),
 				updated_at: new Date().toISOString(),
 				run_started_at: new Date(Date.now() - 60_000).toISOString()
 			} as GitHubWorkflowRun,
@@ -1084,6 +1397,7 @@ describe('buildDashboardData', () => {
 				workflow_id: 2,
 				status: 'completed',
 				conclusion: 'success',
+				created_at: new Date(Date.now() - 30_000).toISOString(),
 				updated_at: new Date().toISOString(),
 				run_started_at: new Date(Date.now() - 30_000).toISOString()
 			} as GitHubWorkflowRun
@@ -1189,6 +1503,7 @@ describe('buildDashboardData', () => {
 				workflow_id: 1,
 				status: 'completed',
 				conclusion: 'success',
+				created_at: new Date(Date.now() - 60000).toISOString(),
 				updated_at: new Date().toISOString(),
 				run_started_at: new Date(Date.now() - 60000).toISOString()
 			} as GitHubWorkflowRun
@@ -1223,6 +1538,7 @@ describe('buildDashboardData', () => {
 				workflow_id: 1,
 				status: 'completed',
 				conclusion: 'success',
+				created_at: new Date(Date.now() - 60000).toISOString(),
 				updated_at: new Date().toISOString(),
 				run_started_at: new Date(Date.now() - 60000).toISOString()
 			} as GitHubWorkflowRun
@@ -1252,6 +1568,7 @@ describe('buildDashboardData', () => {
 				workflow_id: 1,
 				status: 'completed',
 				conclusion: 'success',
+				created_at: new Date(Date.now() - 60000).toISOString(),
 				updated_at: new Date().toISOString(),
 				run_started_at: new Date(Date.now() - 60000).toISOString()
 			} as GitHubWorkflowRun
@@ -1271,6 +1588,113 @@ describe('buildDashboardData', () => {
 });
 
 describe('buildWorkflowDetailData', () => {
+	it.each(['recent_150', 'recent_14_days'] as const)(
+		'keeps full-history percentiles available with the %s average window',
+		async (averageDurationWindow) => {
+			vi.useFakeTimers();
+			try {
+				vi.setSystemTime(new Date('2026-07-18T12:00:00Z'));
+				const octokit = createOctokit('test-token');
+				vi.mocked(octokit.rest.actions.listRepoWorkflows).mockResolvedValue({
+					data: { workflows: [{ id: 1, name: 'CI', path: 'dynamic/ci.yml' }] }
+				} as never);
+				vi.mocked(octokit.rest.actions.listJobsForWorkflowRun).mockResolvedValue({
+					data: { jobs: [] }
+				} as never);
+				const result = await buildWorkflowDetailData(octokit, 'owner', 'repo', 1, {
+					days: 30,
+					averageDurationWindow,
+					cachedRuns: [
+						{
+							id: 1,
+							workflow_id: 1,
+							status: 'completed',
+							conclusion: 'success',
+							created_at: '2026-06-28T12:00:00Z',
+							run_started_at: '2026-06-28T12:00:00Z',
+							updated_at: '2026-06-28T12:02:00Z',
+							effective_completed_at: '2026-06-28T12:02:00Z',
+							timing_quality: 'original'
+						} as GitHubWorkflowRun
+					]
+				});
+				const durationSamples = averageDurationWindow === 'recent_150' ? 1 : 0;
+				expect(result.metrics).toMatchObject({
+					avgDurationMs: durationSamples ? 120_000 : 0,
+					p50DurationMs: 120_000,
+					p95DurationMs: 120_000,
+					metricPopulation: { executedRuns: 1, durationSamples, percentileSamples: 1 }
+				});
+				expect(result.durationTrend[0].durationMs).toBe(120_000);
+			} finally {
+				vi.useRealTimers();
+			}
+		}
+	);
+	it.each(['timed_out', 'action_required', 'startup_failure'] as const)(
+		'preserves the latest %s failure and excludes skipped jobs from execution rates',
+		async (conclusion) => {
+			const octokit = createOctokit('test-token');
+			vi.mocked(octokit.rest.actions.listRepoWorkflows).mockResolvedValue({
+				data: { workflows: [{ id: 1, name: 'CI', path: 'dynamic/ci' }] }
+			} as never);
+			const end = Date.now() - 60_000;
+			const row = {
+				id: 1,
+				workflow_id: 1,
+				status: 'completed',
+				conclusion,
+				created_at: new Date(end - 60_000).toISOString(),
+				run_started_at: new Date(end - 60_000).toISOString(),
+				updated_at: new Date(end).toISOString(),
+				effective_completed_at: new Date(end).toISOString(),
+				timing_quality: 'original'
+			} as GitHubWorkflowRun;
+			vi.mocked(octokit.rest.actions.listJobsForWorkflowRun).mockResolvedValue({
+				data: {
+					jobs: [
+						{
+							id: 1,
+							name: 'build',
+							status: 'completed',
+							conclusion,
+							started_at: row.run_started_at,
+							completed_at: row.updated_at,
+							labels: [],
+							steps: [{ name: 'compile', conclusion }]
+						},
+						{
+							id: 2,
+							name: 'build',
+							status: 'completed',
+							conclusion: 'skipped',
+							started_at: null,
+							completed_at: null,
+							labels: [],
+							steps: []
+						}
+					]
+				}
+			} as never);
+			const result = await buildWorkflowDetailData(octokit, 'owner', 'repo', 1, {
+				cachedRuns: [row],
+				days: 7
+			});
+			expect(result.metrics).toMatchObject({
+				failureCount: 1,
+				successRate: 0,
+				metricPopulation: { executedRuns: 1, durationSamples: 1 }
+			});
+			expect(result.latestFailure).toMatchObject({
+				runId: 1,
+				jobName: 'build',
+				stepName: 'compile'
+			});
+			expect(result.jobGraphNodes[0]).toMatchObject({ runCount: 1, successRate: 0 });
+			expect(result.wastedMinutes).toBe(1);
+		}
+	);
+
 	it('builds workflow detail data', async () => {
 		const octokit = createOctokit('test-token');
 		const mockWorkflows: GitHubWorkflow[] = [
@@ -1282,6 +1706,7 @@ describe('buildWorkflowDetailData', () => {
 				workflow_id: 123,
 				status: 'completed',
 				conclusion: 'success',
+				created_at: new Date(Date.now() - 60000).toISOString(),
 				updated_at: new Date().toISOString(),
 				run_started_at: new Date(Date.now() - 60000).toISOString()
 			} as GitHubWorkflowRun
@@ -1372,7 +1797,16 @@ describe('buildWorkflowDetailData', () => {
 						created_at: '2026-06-11T12:00:00.499Z',
 						run_started_at: '2026-06-11T12:00:00.499Z',
 						updated_at: '2026-08-11T12:00:00.499Z'
-					}
+					},
+					...['2026-07-11T12:00:00.500Z', '2026-07-11T12:00:00.501Z'].map((created_at, index) => ({
+						id: index + 3,
+						workflow_id: 123,
+						status: 'completed',
+						conclusion: 'failure',
+						created_at,
+						run_started_at: created_at,
+						updated_at: '2026-08-11T12:00:00.500Z'
+					}))
 				] as GitHubWorkflowRun[];
 				const original = structuredClone(runs);
 				let persisted = false;
@@ -1412,6 +1846,16 @@ describe('buildWorkflowDetailData', () => {
 				});
 
 				expect(result.metrics.totalRuns).toBe(1);
+				expect(result.metrics.metricPopulation).toEqual({
+					executedRuns: 1,
+					completedRuns: 1,
+					durationSamples: 1,
+					percentileSamples: 1
+				});
+				expect(result.totalMinutes30d).toBe(1);
+				expect(result.runHistory.reduce((sum, point) => sum + point.total, 0)).toBe(1);
+				expect(result.minutesTrend.reduce((sum, point) => sum + point.minutes, 0)).toBe(1);
+				expect(octokit.rest.actions.listJobsForWorkflowRun).toHaveBeenCalledTimes(1);
 				expect(result.recentRuns.map((run) => run.id)).toEqual([1]);
 				expect(result.durationTrend.map((run) => run.runId)).toEqual([1]);
 				expect(result.latestFailure).toBeNull();
@@ -1471,6 +1915,12 @@ describe('buildWorkflowDetailData', () => {
 				});
 
 				expect(result.metrics.totalRuns).toBe(0);
+				expect(result.metrics.metricPopulation).toEqual({
+					executedRuns: 0,
+					completedRuns: 0,
+					durationSamples: 0,
+					percentileSamples: 0
+				});
 				expect(result.recentRuns).toEqual([]);
 				expect(result.durationTrend).toEqual([]);
 				expect(result.completedRunCount).toBe(0);

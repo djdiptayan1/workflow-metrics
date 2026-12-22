@@ -11,7 +11,8 @@ An open-source dashboard for GitHub Actions metrics with AI-powered optimization
 
 - **Read-only GitHub OAuth login** — Sign in with GitHub using `repo` and `read:org` scopes to read repositories, Actions data, pull requests, and logs; the app does not write to repositories
 - **Repository overview dashboard** — Total runs, success rate, average duration, build minutes, skip rate, and DORA metrics across a selectable Actions history window
-- **DORA metrics** — Workflow-based Deployment Frequency, Lead Time for Changes, Change Failure Rate, and Mean Time to Recovery across the selected history window
+- **CI delivery proxies** — Selected-workflow frequency, lead time, failure rate, and workflow/branch recovery episodes; these do not verify production deployments or incidents
+- **Period comparisons** — Compare equal earlier/recent halves of a selected 7/30/90-day window, with date bounds, run counts, and unavailable-baseline disclosures
 - **Run history + workflow-change markers** — Visual breakdown of success/failure/cancelled runs plus commit markers when workflow files changed
 - **Duration by workflow** — Bar chart comparing average duration across all workflows
 - **Build minutes + billable minutes** — Raw build minutes with billable estimate using GitHub-hosted runner multipliers (Linux ×1, Windows ×2, macOS ×10)
@@ -21,7 +22,7 @@ An open-source dashboard for GitHub Actions metrics with AI-powered optimization
 - **Recent runs table** — Paginated history of every imported run with status, branch, actor, duration, and direct in-app investigation links
 - **Workflow inventory** — Search every workflow, pin important ones, classify production/development workflows, see total run counts, and surface the latest failure prominently
 - **Workflow detail dashboard** — Deep dive into a single workflow: P50/P95 duration, build minutes, billable minutes, skip rate, and cost efficiency
-- **Workflow structure flow chart** — Interactive workflow graph (trigger + job dependency DAG) with runner labels and step counts
+- **Workflow structure flow chart** — Load the interactive workflow graph on demand, with runner labels and step counts
 - **Job + step breakdowns** — Per-job timing analysis (avg/min/max) and slowest-job step-level breakdown from recent completed runs
 - **Run failure investigation** — Open any run inside the app to inspect failed jobs and steps, copy the full GitHub log, and generate an AI explanation with commit/PR attribution and suggested next actions
 - **Workflow file preview** — Inspect workflow YAML from the workflow detail page without leaving the dashboard
@@ -55,6 +56,17 @@ Completed all-time imports refresh incrementally; weekly full reconciliation rem
 Rolling windows exclude expired runs from analytics and pagination. Failed or slow background
 refreshes keep cached data visible with an explicit status. Workflow-file hits and known-missing
 files are cached for one hour.
+
+Refreshes write only changed run payloads, batch Redis work, and publish complete index membership
+atomically. Resumable imports stage indexes separately from the currently readable history. Exact
+staging keys are cleaned up or expire; shared run payloads are retained rather than deleting data
+still needed by another lookback or workflow. This cache requires standalone Redis 6.2 or newer.
+
+Charts include keyboard/touch inspectors and expandable data tables. Duration plots use timestamps
+and preserve extrema and non-success outcomes when sampling; dense non-success series may exceed
+the soft sampling target. Contributor legends include every listed category. Zero-sample rates and
+durations display as unavailable, not measured zeros. Source sync and snapshot calculation times
+are shown separately. Search, filters and run pagination survive snapshot publication.
 
 ### Pull requests
 

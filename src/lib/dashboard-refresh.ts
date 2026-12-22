@@ -2,6 +2,7 @@ export type DashboardSnapshot<T> = {
 	data: T;
 	isStale: boolean;
 	snapshotAt: string | null;
+	sourceUpdatedAt?: string | null;
 	refresh: string | null;
 	retryAfterMs: number;
 };
@@ -12,6 +13,7 @@ export function dashboardSnapshot<T>(response: Response, data: T): DashboardSnap
 		data,
 		isStale: response.headers.get('X-Data-Stale') === 'true',
 		snapshotAt: response.headers.get('X-Data-Snapshot-At'),
+		sourceUpdatedAt: response.headers.get('X-Data-Source-Updated-At'),
 		refresh: response.headers.get('X-Data-Refresh'),
 		retryAfterMs: retryAfter > 0 ? Math.min(retryAfter * 1_000, 10_000) : 2_000
 	};

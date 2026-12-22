@@ -22,6 +22,7 @@ export interface GitHubWorkflowRun {
 		| 'skipped'
 		| 'timed_out'
 		| 'action_required'
+		| 'startup_failure'
 		| null;
 	head_branch: string | null;
 	head_sha: string;

@@ -19,7 +19,9 @@ import type {
 	RunnerType,
 	WorkflowJobNode,
 	WorkflowJobEdge,
-	AverageDurationWindow
+	AverageDurationWindow,
+	PeriodMetrics,
+	PeriodComparison
 } from '$lib/types/metrics';
 import { buildJobGraphFromWorkflow } from '$lib/server/workflow-graph';
 import {
@@ -723,13 +725,18 @@ export async function fetchJobsForRun(
 	repo: string,
 	runId: number
 ): Promise<GitHubJob[]> {
-	const { data } = await octokit.rest.actions.listJobsForWorkflowRun({
-		owner,
-		repo,
-		run_id: runId,
-		per_page: 100
-	});
-	return data.jobs as unknown as GitHubJob[];
+	const jobs: GitHubJob[] = [];
+	for (let page = 1; ; page++) {
+		const { data } = await octokit.rest.actions.listJobsForWorkflowRun({
+			owner,
+			repo,
+			run_id: runId,
+			per_page: 100,
+			page
+		});
+		jobs.push(...(data.jobs as unknown as GitHubJob[]));
+		if (data.jobs.length < 100) return jobs;
+	}
 }
 
 const trustedGitHubLogHosts = new Set([
@@ -796,30 +803,44 @@ export async function fetchWorkflowFileCommits(
 	since: Date
 ): Promise<WorkflowFileCommit[]> {
 	const sinceIso = since.toISOString();
-	const { data } = await octokit.rest.repos.listCommits({
-		owner,
-		repo,
-		path: '.github/workflows',
-		since: sinceIso,
-		per_page: 100
-	});
-
 	const out: WorkflowFileCommit[] = [];
-	for (const c of data as Array<{
-		sha: string;
-		commit: { message: string; committer?: { date: string } };
-	}>) {
-		const committedAt = c.commit?.committer?.date ?? sinceIso;
-		const dateKey = committedAt.slice(0, 10);
-		out.push({
-			date: dateKey,
-			committedAt,
-			sha: c.sha.slice(0, 7),
-			message: (c.commit?.message ?? '').split('\n')[0].slice(0, 80),
-			paths: []
+	for (let page = 1; ; page++) {
+		const { data } = await octokit.rest.repos.listCommits({
+			owner,
+			repo,
+			path: '.github/workflows',
+			since: sinceIso,
+			per_page: 100,
+			page
 		});
+		for (const c of data as Array<{
+			sha: string;
+			commit: { message: string; committer?: { date: string } };
+		}>) {
+			const committedAt = c.commit?.committer?.date ?? sinceIso;
+			out.push({
+				date: committedAt.slice(0, 10),
+				committedAt,
+				sha: c.sha.slice(0, 7),
+				message: (c.commit?.message ?? '').split('\n')[0].slice(0, 80),
+				paths: []
+			});
+		}
+		if (data.length < 100) return out;
 	}
-	return out;
+}
+
+function isFailure(conclusion: string | null): boolean {
+	return (
+		conclusion === 'failure' ||
+		conclusion === 'timed_out' ||
+		conclusion === 'action_required' ||
+		conclusion === 'startup_failure'
+	);
+}
+
+function isSkipped(conclusion: string | null): boolean {
+	return conclusion === 'skipped' || conclusion === 'neutral';
 }
 
 const AVERAGE_DURATION_RUN_LIMIT = 150;
@@ -827,11 +848,12 @@ const AVERAGE_DURATION_DAYS = 14;
 
 function runsForAverage(
 	runs: GitHubWorkflowRun[],
-	window: AverageDurationWindow
+	window: AverageDurationWindow,
+	observationAt: number
 ): GitHubWorkflowRun[] {
 	const completed = runs.filter((run) => run.status === 'completed');
 	if (window === 'recent_14_days') {
-		const cutoff = Date.now() - AVERAGE_DURATION_DAYS * 86_400_000;
+		const cutoff = observationAt - AVERAGE_DURATION_DAYS * 86_400_000;
 		return completed.filter((run) => {
 			const startedAt = getRunTiming(run).startedAt ?? run.created_at;
 			return Date.parse(startedAt) >= cutoff;
@@ -850,14 +872,15 @@ function runsForAverage(
 function computeWorkflowMetrics(
 	workflow: GitHubWorkflow,
 	runs: GitHubWorkflowRun[],
-	averageDurationWindow: AverageDurationWindow
+	averageDurationWindow: AverageDurationWindow,
+	observationAt: number
 ): WorkflowMetrics {
-	const workflowRuns = runs.filter((r) => r.workflow_id === workflow.id);
+	const workflowRuns = runs;
 	const completed = workflowRuns.filter((r) => r.status === 'completed');
 	const successCount = completed.filter((r) => r.conclusion === 'success').length;
-	const failureCount = completed.filter((r) => r.conclusion === 'failure').length;
+	const failureCount = completed.filter((r) => isFailure(r.conclusion)).length;
 	const cancelledCount = completed.filter((r) => r.conclusion === 'cancelled').length;
-	const skippedCount = completed.filter((r) => r.conclusion === 'skipped').length;
+	const skippedCount = completed.filter((r) => isSkipped(r.conclusion)).length;
 
 	// Success/failure rates only among runs that actually executed (exclude skipped/cancelled)
 	const executedCount = successCount + failureCount;
@@ -866,9 +889,9 @@ function computeWorkflowMetrics(
 	const failureRate =
 		executedCount > 0 ? Math.round((failureCount / executedCount) * 1000) / 10 : 0;
 	const skipRate =
-		workflowRuns.length > 0 ? Math.round((skippedCount / workflowRuns.length) * 1000) / 10 : 0;
+		completed.length > 0 ? Math.round((skippedCount / completed.length) * 1000) / 10 : 0;
 
-	const durations = runsForAverage(workflowRuns, averageDurationWindow)
+	const durations = runsForAverage(workflowRuns, averageDurationWindow, observationAt)
 		.map((r) => getRunTiming(r).durationMs)
 		.filter((d): d is number => d !== null);
 	const allDurations = completed
@@ -885,6 +908,12 @@ function computeWorkflowMetrics(
 		workflowId: workflow.id,
 		workflowName: workflow.name,
 		workflowPath: workflow.path,
+		metricPopulation: {
+			executedRuns: executedCount,
+			completedRuns: completed.length,
+			durationSamples: durations.length,
+			percentileSamples: allDurations.length
+		},
 		totalRuns: workflowRuns.length,
 		successCount,
 		failureCount,
@@ -937,10 +966,11 @@ function buildRunTrend(
 		if (!map.has(key)) continue;
 		const point = map.get(key)!;
 		point.total++;
+		if (run.status !== 'completed') continue;
 		if (run.conclusion === 'success') point.success++;
-		else if (run.conclusion === 'failure') point.failure++;
+		else if (isFailure(run.conclusion)) point.failure++;
 		else if (run.conclusion === 'cancelled') point.cancelled++;
-		else if (run.conclusion === 'skipped') point.skipped++;
+		else if (isSkipped(run.conclusion)) point.skipped++;
 	}
 
 	return Array.from(map.values());
@@ -959,9 +989,9 @@ function computeDoraMetrics(
 
 	const completed = filteredRuns.filter((r) => r.status === 'completed');
 	const successCount = completed.filter((r) => r.conclusion === 'success').length;
-	const failureCount = completed.filter((r) => r.conclusion === 'failure').length;
+	const failureCount = completed.filter((r) => isFailure(r.conclusion)).length;
 	const successOrFailure = completed.filter(
-		(r) => r.conclusion === 'success' || r.conclusion === 'failure'
+		(r) => r.conclusion === 'success' || isFailure(r.conclusion)
 	);
 
 	// Deployment frequency: successful runs per week and per day
@@ -975,7 +1005,7 @@ function computeDoraMetrics(
 
 	// Lead time: commit → stable run end, or created_at → stable run end as proxy.
 	const leadTimesMs: number[] = [];
-	let usedCommitTimestamp = false;
+	let commitSamples = 0;
 	for (const r of successOrFailure) {
 		const completedAt = getRunTiming(r).completedAt;
 		if (!completedAt) continue;
@@ -983,8 +1013,8 @@ function computeDoraMetrics(
 		const startMs = r.head_commit?.timestamp
 			? new Date(r.head_commit.timestamp).getTime()
 			: new Date(r.created_at).getTime();
-		if (r.head_commit?.timestamp) usedCommitTimestamp = true;
 		if (!isNaN(startMs) && !isNaN(endMs) && endMs >= startMs) {
+			if (r.head_commit?.timestamp) commitSamples++;
 			leadTimesMs.push(endMs - startMs);
 		}
 	}
@@ -998,7 +1028,7 @@ function computeDoraMetrics(
 				)
 			: null;
 
-	// MTTR: for each timed failure, time until the next timed success.
+	// One incident episode per workflow and branch, beginning at its first failure.
 	const byCompletedAt = completed
 		.filter((run) => getRunTiming(run).completedAt !== null)
 		.sort(
@@ -1007,16 +1037,21 @@ function computeDoraMetrics(
 				new Date(getRunTiming(b).completedAt!).getTime()
 		);
 	const recoveryTimesMs: number[] = [];
-	for (let i = 0; i < byCompletedAt.length; i++) {
-		if (byCompletedAt[i].conclusion !== 'failure') continue;
-		const failureEnd = new Date(getRunTiming(byCompletedAt[i]).completedAt!).getTime();
-		for (let j = i + 1; j < byCompletedAt.length; j++) {
-			if (byCompletedAt[j].conclusion === 'success') {
-				recoveryTimesMs.push(
-					new Date(getRunTiming(byCompletedAt[j]).completedAt!).getTime() - failureEnd
-				);
-				break;
-			}
+	const episodes = new Map<number, Map<string, number>>();
+	for (const run of byCompletedAt) {
+		// Unknown branches cannot establish that two runs belong to the same episode.
+		if (run.head_branch == null) continue;
+		const endedAt = Date.parse(getRunTiming(run).completedAt!);
+		let branches = episodes.get(run.workflow_id);
+		if (!branches) {
+			branches = new Map();
+			episodes.set(run.workflow_id, branches);
+		}
+		if (isFailure(run.conclusion) && !branches.has(run.head_branch)) {
+			branches.set(run.head_branch, endedAt);
+		} else if (run.conclusion === 'success' && branches.has(run.head_branch)) {
+			recoveryTimesMs.push(endedAt - branches.get(run.head_branch)!);
+			branches.delete(run.head_branch);
 		}
 	}
 	const meanTimeToRecoveryMs =
@@ -1027,9 +1062,79 @@ function computeDoraMetrics(
 	return {
 		deploymentFrequency: { perWeek, perDay },
 		leadTimeForChangesMs,
-		leadTimeFromCommit: usedCommitTimestamp,
+		basis: 'ci-workflow-proxy',
+		executedRuns: deployCount,
+		leadTimeSamples: leadTimesMs.length,
+		leadTimeBasis:
+			leadTimesMs.length === 0
+				? 'unavailable'
+				: commitSamples === 0
+					? 'trigger'
+					: commitSamples === leadTimesMs.length
+						? 'commit'
+						: 'mixed',
+		recoveryEpisodes: recoveryTimesMs.length,
+		leadTimeFromCommit: leadTimesMs.length > 0 && commitSamples === leadTimesMs.length,
 		changeFailureRate,
 		meanTimeToRecoveryMs
+	};
+}
+
+function comparePeriods(runs: GitHubWorkflowRun[], from: number, to: number): PeriodComparison {
+	const midpoint = from + (to - from) / 2;
+	const halves: GitHubWorkflowRun[][] = [[], []];
+	for (const run of runs) {
+		const createdAt = Date.parse(run.created_at);
+		if (createdAt >= from && createdAt < to) halves[createdAt < midpoint ? 0 : 1].push(run);
+	}
+	const periods = halves.map((periodRuns, index): PeriodMetrics => {
+		let successes = 0;
+		let executedRuns = 0;
+		let durationTotal = 0;
+		let durationSamples = 0;
+		let totalMinutes = 0;
+		for (const run of periodRuns) {
+			if (run.status !== 'completed') continue;
+			if (run.conclusion === 'success') successes++;
+			if (run.conclusion === 'success' || isFailure(run.conclusion)) executedRuns++;
+			const duration = getRunTiming(run).durationMs;
+			if (duration !== null) {
+				durationTotal += duration;
+				durationSamples++;
+				totalMinutes += Math.ceil(duration / 60_000);
+			}
+		}
+		return {
+			from: new Date(index === 0 ? from : midpoint).toISOString(),
+			to: new Date(index === 0 ? midpoint : to).toISOString(),
+			totalRuns: periodRuns.length,
+			executedRuns,
+			successRate: executedRuns > 0 ? Math.round((successes / executedRuns) * 1000) / 10 : null,
+			avgDurationMs: durationSamples > 0 ? Math.round(durationTotal / durationSamples) : null,
+			totalMinutes
+		};
+	});
+	const [previous, current] = periods;
+	// A zero baseline has no finite percentage change (including zero → zero).
+	const percent = (value: number | null, baseline: number | null): number | null =>
+		value !== null && baseline !== null && baseline > 0
+			? Math.round(((value - baseline) / baseline) * 1000) / 10
+			: null;
+	return {
+		basis: 'selected-window-halves',
+		coverage: 'available-window',
+		label: 'Recent half vs earlier half of selected window',
+		current,
+		previous,
+		delta: {
+			totalRunsPercent: percent(current.totalRuns, previous.totalRuns),
+			successRatePoints:
+				current.successRate !== null && previous.successRate !== null
+					? Math.round((current.successRate - previous.successRate) * 10) / 10
+					: null,
+			avgDurationPercent: percent(current.avgDurationMs, previous.avgDurationMs),
+			totalMinutesPercent: percent(current.totalMinutes, previous.totalMinutes)
+		}
 	};
 }
 
@@ -1276,7 +1381,7 @@ function computeMinutesOverview(
 		workflowMinutesMap.set(run.workflow_id, prev + minutes);
 
 		// Wasted minutes (failures + cancelled)
-		if (run.conclusion === 'failure' || run.conclusion === 'cancelled') {
+		if (isFailure(run.conclusion) || run.conclusion === 'cancelled') {
 			wastedMinutes += minutes;
 		}
 
@@ -1369,7 +1474,7 @@ function computeMinutesDetail(
 		const minutes = runDurationMinutes(run);
 		if (minutes === null) continue;
 		totalMinutes30d += minutes;
-		if (run.conclusion === 'failure' || run.conclusion === 'cancelled') {
+		if (isFailure(run.conclusion) || run.conclusion === 'cancelled') {
 			wastedMinutes += minutes;
 		}
 		const dateKey = (getRunTiming(run).startedAt ?? run.created_at).slice(0, 10);
@@ -1525,6 +1630,22 @@ export async function buildDashboardData(
 	let runs: GitHubWorkflowRun[];
 	let workflows: GitHubWorkflow[];
 	let workflowFileCommits: WorkflowFileCommit[];
+	let workflowFileCommitsStatus: 'complete' | 'unavailable' = 'complete';
+	const loadWorkflowFileCommits = async () => {
+		try {
+			return await fetchWorkflowFileCommits(octokit, owner, repo, windowStart);
+		} catch (cause) {
+			const seen = new Set<unknown>();
+			for (let error: unknown = cause; error && typeof error === 'object' && !seen.has(error); ) {
+				seen.add(error);
+				const wrapped = error as { name?: string; cause?: unknown };
+				if (wrapped.name === 'AbortError' || wrapped.name === 'TimeoutError') throw cause;
+				error = wrapped.cause;
+			}
+			workflowFileCommitsStatus = 'unavailable';
+			return [];
+		}
+	};
 
 	if (cachedRuns != null) {
 		timing('cache: use cached runs', 0, { runs: cachedRuns.length });
@@ -1532,9 +1653,7 @@ export async function buildDashboardData(
 		const start = now();
 		[workflows, workflowFileCommits] = await Promise.all([
 			fetchWorkflows(octokit, owner, repo),
-			fetchWorkflowFileCommits(octokit, owner, repo, windowStart).catch(
-				() => [] as WorkflowFileCommit[]
-			)
+			loadWorkflowFileCommits()
 		]);
 		timing('GitHub: fetchWorkflows + fetchWorkflowFileCommits (cache hit)', now() - start, {
 			workflows: workflows.length,
@@ -1552,9 +1671,7 @@ export async function buildDashboardData(
 			fetchAllWorkflowRunsForRepo(octokit, owner, repo, created, onTiming, onProgress),
 			(async () => {
 				const start = now();
-				const c = await fetchWorkflowFileCommits(octokit, owner, repo, windowStart).catch(
-					() => [] as WorkflowFileCommit[]
-				);
+				const c = await loadWorkflowFileCommits();
 				timing('GitHub: fetchWorkflowFileCommits', now() - start, { count: c.length });
 				return c;
 			})()
@@ -1562,7 +1679,12 @@ export async function buildDashboardData(
 		timing('GitHub: Promise.all(workflows, runs, commits)', now() - parallelStart);
 	}
 
-	if (!isAllTime) runs = runs.filter((run) => !isBeforeCutoff(run, windowStart.getTime()));
+	if (!isAllTime) {
+		runs = runs.filter((run) => {
+			const createdAt = Date.parse(run.created_at);
+			return createdAt >= windowStart.getTime() && createdAt < observationAt;
+		});
+	}
 	await repairWorkflowRunTimings(octokit, owner, repo, runs, onRepairProgress);
 	if (cachedRuns == null) await onRunsFetched?.(runs);
 
@@ -1595,8 +1717,14 @@ export async function buildDashboardData(
 
 	onComputeStart?.();
 	const computeStart = now();
+	const runsByWorkflow = new Map<number, GitHubWorkflowRun[]>();
+	for (const run of runs) {
+		const group = runsByWorkflow.get(run.workflow_id);
+		if (group) group.push(run);
+		else runsByWorkflow.set(run.workflow_id, [run]);
+	}
 	const workflowMetrics = workflows.map((w) =>
-		computeWorkflowMetrics(w, runs, averageDurationWindow)
+		computeWorkflowMetrics(w, runsByWorkflow.get(w.id) ?? [], averageDurationWindow, observationAt)
 	);
 	timing('compute: workflowMetrics', now() - computeStart, { workflows: workflows.length });
 
@@ -1626,8 +1754,8 @@ export async function buildDashboardData(
 
 	const completedRuns = runs.filter((r) => r.status === 'completed');
 	const successRuns = completedRuns.filter((r) => r.conclusion === 'success');
-	const failureRuns = completedRuns.filter((r) => r.conclusion === 'failure');
-	const skippedRuns = completedRuns.filter((r) => r.conclusion === 'skipped');
+	const failureRuns = completedRuns.filter((r) => isFailure(r.conclusion));
+	const skippedRuns = completedRuns.filter((r) => isSkipped(r.conclusion));
 	const executedRuns = successRuns.length + failureRuns.length;
 	const successRate =
 		executedRuns > 0 ? Math.round((successRuns.length / executedRuns) * 1000) / 10 : 0;
@@ -1635,7 +1763,7 @@ export async function buildDashboardData(
 	const skipRate =
 		completedRuns.length > 0 ? Math.round((totalSkipped / completedRuns.length) * 1000) / 10 : 0;
 
-	const durations = runsForAverage(runs, averageDurationWindow)
+	const durations = runsForAverage(runs, averageDurationWindow, observationAt)
 		.map((r) => getRunTiming(r).durationMs)
 		.filter((d): d is number => d !== null);
 	const avgDurationMs =
@@ -1644,6 +1772,16 @@ export async function buildDashboardData(
 	return {
 		owner,
 		repo,
+		analyticsVersion: 2,
+		metricPopulation: {
+			executedRuns,
+			completedRuns: completedRuns.length,
+			durationSamples: durations.length
+		},
+		comparison:
+			days === 7 || days === 30 || days === 90
+				? comparePeriods(runs, windowStart.getTime(), observationAt)
+				: undefined,
 		totalRuns: runs.length,
 		// We paginate until GitHub returns a short page, so this is the actual imported count.
 		totalRunsIsCapped: false,
@@ -1657,6 +1795,7 @@ export async function buildDashboardData(
 		workflowMetrics,
 		timingDataQuality: summarizeTimingQuality(runs),
 		workflowFileCommits,
+		workflowFileCommitsStatus,
 		dora,
 		timeWindowDays: effectiveDays,
 		isAllTime,
@@ -1712,7 +1851,12 @@ export async function buildWorkflowDetailData(
 		]);
 	}
 
-	if (cutoff !== null) runs = runs.filter((run) => !isBeforeCutoff(run, cutoff));
+	if (cutoff !== null) {
+		runs = runs.filter((run) => {
+			const createdAt = Date.parse(run.created_at);
+			return createdAt >= cutoff && createdAt < observationAt;
+		});
+	}
 	// Timing repair mutates rows; keep caller-owned cached history unchanged.
 	if (cachedRuns != null) runs = runs.map((run) => ({ ...run }));
 	await repairWorkflowRunTimings(octokit, owner, repo, runs, onRepairProgress);
@@ -1794,7 +1938,12 @@ export async function buildWorkflowDetailData(
 		})
 	);
 
-	const metrics = computeWorkflowMetrics(workflow, runs, averageDurationWindow);
+	const metrics = computeWorkflowMetrics(
+		workflow,
+		runs.filter((run) => run.workflow_id === workflowId),
+		averageDurationWindow,
+		observationAt
+	);
 
 	const minutesMetrics = computeMinutesDetail(
 		runs,
@@ -1816,13 +1965,14 @@ export async function buildWorkflowDetailData(
 	);
 	// Only the most recent completed run counts as "latest failed" — completedRuns is newest-first,
 	// so this must NOT be a .find() scan (that would surface an older failure even after a later success).
-	const latestFailedRun = completedRuns[0]?.conclusion === 'failure' ? completedRuns[0] : null;
+	const latestFailedRun =
+		completedRuns[0] && isFailure(completedRuns[0].conclusion) ? completedRuns[0] : null;
 	const latestFailedRunIndex = latestFailedRun
 		? recentCompleted.findIndex((run) => run.id === latestFailedRun.id)
 		: -1;
 	const failedJobs = latestFailedRunIndex >= 0 ? (jobsPerRun[latestFailedRunIndex] ?? []) : [];
-	const failedJob = failedJobs.find((job) => job.conclusion === 'failure') ?? null;
-	const failedStep = failedJob?.steps.find((step) => step.conclusion === 'failure') ?? null;
+	const failedJob = failedJobs.find((job) => isFailure(job.conclusion)) ?? null;
+	const failedStep = failedJob?.steps.find((step) => isFailure(step.conclusion)) ?? null;
 	const durationByJob = new Map<string, JobBreakdown>();
 	for (const jb of jobBreakdown) {
 		durationByJob.set(jb.jobName, jb);
@@ -1843,7 +1993,7 @@ export async function buildWorkflowDetailData(
 
 	for (const jobs of jobsPerRun) {
 		for (const job of jobs) {
-			if (job.conclusion === null) continue;
+			if (job.conclusion !== 'success' && !isFailure(job.conclusion)) continue;
 			const name = job.name;
 			const current = successStats.get(name) ?? { success: 0, total: 0 };
 			if (job.conclusion === 'success') {
@@ -1951,6 +2101,7 @@ export async function buildWorkflowDetailData(
 	}
 
 	return {
+		analyticsVersion: 2,
 		workflowId,
 		workflowName: workflow.name,
 		workflowPath: workflow.path,

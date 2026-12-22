@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
 	snapshot: vi.fn(),
 	checkpoint: vi.fn(),
+	revision: vi.fn(),
 	source: vi.fn(),
 	plan: vi.fn(),
 	build: vi.fn(),
@@ -15,6 +16,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('$lib/server/workflow-runs-cache', () => ({
 	getWorkflowDetailSnapshot: mocks.snapshot,
 	getAllTimeImportCheckpoint: mocks.checkpoint,
+	getWorkflowIndexRevision: mocks.revision,
 	getWorkflowRuns: mocks.runs,
 	acquireSyncLock: mocks.lock,
 	releaseSyncLock: mocks.release,
@@ -58,6 +60,7 @@ function event(actionsLookback = '30') {
 	} as unknown as Parameters<typeof load>[0];
 }
 const detail = {
+	durationTrendOriginalCount: 0,
 	durationTrend: [],
 	recentRuns: [],
 	runs: [],
@@ -68,6 +71,8 @@ const detail = {
 beforeEach(() => {
 	vi.resetAllMocks();
 	mocks.plan.mockResolvedValue('unknown');
+	mocks.revision.mockResolvedValue('previous-revision');
+	mocks.store.mockResolvedValue('published-revision');
 	mocks.checkpoint.mockResolvedValue(null);
 	mocks.lock.mockResolvedValue('token');
 	mocks.release.mockResolvedValue(undefined);
@@ -144,6 +149,29 @@ describe('workflow detail refresh', () => {
 		expect(mocks.plan).not.toHaveBeenCalled();
 		expect(mocks.incremental).not.toHaveBeenCalled();
 	});
+	it('bounds normal trend payloads while retaining failure evidence and original count', async () => {
+		mocks.snapshot.mockResolvedValue(null);
+		const trend = Array.from({ length: 1000 }, (_, i) => ({
+			runId: i,
+			runNumber: i,
+			startedAt: new Date(Date.UTC(2026, 11, 1) + i * 60_000).toISOString(),
+			durationMs: i === 555 ? 900000 : 30000,
+			conclusion: i === 555 ? 'failure' : 'success',
+			branch: 'main'
+		}));
+		mocks.build.mockResolvedValue({
+			...detail,
+			durationTrend: trend,
+			durationTrendOriginalCount: trend.length
+		});
+		const result = (await load(event())) as {
+			detailData: { durationTrend: typeof trend; durationTrendOriginalCount: number };
+		};
+		expect(result.detailData.durationTrendOriginalCount).toBe(1000);
+		expect(result.detailData.durationTrend.length).toBeLessThan(1000);
+		expect(result.detailData.durationTrend.some((run) => run.runId === 555)).toBe(true);
+	});
+
 	it('refreshes source data before replacing a missing derived snapshot', async () => {
 		mocks.snapshot.mockResolvedValue(null);
 		await load(event());
@@ -156,7 +184,9 @@ describe('workflow detail refresh', () => {
 			1,
 			'recent_150',
 			expect.any(Object),
-			expect.any(String)
+			expect.any(String),
+			'token',
+			'published-revision'
 		);
 	});
 });

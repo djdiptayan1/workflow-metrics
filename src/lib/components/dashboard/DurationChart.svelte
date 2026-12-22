@@ -13,19 +13,18 @@
 	} = $props();
 
 	const sorted = $derived(
-		[...metrics]
-			.filter((m) => m.totalRuns > 0)
-			.sort((a, b) => b.avgDurationMs - a.avgDurationMs)
-			.slice(0, 8)
+		[...metrics].filter((m) => m.totalRuns > 0).sort((a, b) => b.avgDurationMs - a.avgDurationMs)
 	);
-	const maxDuration = $derived(Math.max(...sorted.map((m) => m.avgDurationMs), 1));
+	const maxDuration = $derived(
+		sorted.reduce((max, metric) => Math.max(max, metric.avgDurationMs), 1)
+	);
 </script>
 
-<div class="bg-card border border-border rounded-xl p-5 space-y-4">
-	<h2 class="text-sm font-semibold text-foreground">Avg Duration by Workflow</h2>
+<div class="bg-card border-border space-y-4 rounded-xl border p-5">
+	<h2 class="text-foreground text-sm font-semibold">Avg Duration by Workflow</h2>
 
 	{#if sorted.length === 0}
-		<div class="flex items-center justify-center h-32 text-muted-foreground text-sm">
+		<div class="text-muted-foreground flex h-32 items-center justify-center text-sm">
 			No workflow data available
 		</div>
 	{:else}
@@ -35,23 +34,48 @@
 					<div class="flex items-center justify-between text-xs">
 						<a
 							href={`/dashboard/workflow/${m.workflowId}?owner=${encodeURIComponent(owner)}&repo=${encodeURIComponent(repo)}`}
-							class="text-foreground font-medium truncate max-w-48 hover:text-primary hover:underline transition-colors"
+							class="text-foreground hover:text-primary min-w-0 font-medium break-all transition-colors hover:underline"
 							title={m.workflowName}
 						>
 							{m.workflowName}
 						</a>
 						<span class="text-muted-foreground ml-2 flex-shrink-0">
-							{formatDuration(m.avgDurationMs)}
+							{m.metricPopulation?.durationSamples === 0 ? 'N/A' : formatDuration(m.avgDurationMs)}
 						</span>
 					</div>
-					<div class="h-2 bg-muted rounded-full overflow-hidden">
+					<div class="bg-muted h-2 overflow-hidden rounded-full">
 						<div
-							class="h-full rounded-full bg-primary transition-all"
+							class="bg-primary h-full rounded-full transition-all"
 							style="width: {(m.avgDurationMs / maxDuration) * 100}%"
 						></div>
 					</div>
 				</div>
 			{/each}
 		</div>
+		<details class="text-muted-foreground text-xs">
+			<summary class="cursor-pointer py-2"
+				>Workflow duration data ({sorted.length} workflows)</summary
+			>
+			<div class="max-h-80 overflow-auto">
+				<table class="w-full text-left">
+					<caption class="sr-only">Average workflow durations ranked longest first</caption><thead
+						><tr
+							><th class="p-2">Workflow</th><th class="p-2">Average duration</th><th class="p-2"
+								>Runs</th
+							></tr
+						></thead
+					><tbody
+						>{#each sorted as metric (metric.workflowId)}<tr
+								><td class="p-2 break-all">{metric.workflowName}</td><td
+									class="p-2 whitespace-nowrap"
+									>{metric.metricPopulation?.durationSamples === 0
+										? 'N/A'
+										: formatDuration(metric.avgDurationMs)}</td
+								><td class="p-2">{metric.totalRuns}</td></tr
+							>{/each}</tbody
+					>
+				</table>
+			</div>
+		</details>
 	{/if}
 </div>

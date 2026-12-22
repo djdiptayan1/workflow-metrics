@@ -14,6 +14,7 @@ function response(value: string, refresh = 'idle', stale = false, snapshotAt = u
 			'Content-Type': 'application/json',
 			'X-Data-Stale': String(stale),
 			'X-Data-Snapshot-At': snapshotAt,
+			'X-Data-Source-Updated-At': originalAt,
 			'X-Data-Refresh': refresh,
 			'Retry-After': '2'
 		}
@@ -51,6 +52,7 @@ describe('observeDashboardRefresh', () => {
 
 		expect(result.status).toBe('complete');
 		expect(result.snapshot.data).toEqual({ value: 'finished' });
+		expect(result.snapshot.sourceUpdatedAt).toBe(originalAt);
 		expect(fetch).toHaveBeenCalledTimes(3);
 		for (const [url] of vi.mocked(fetch).mock.calls) {
 			expect(url).toBe('/api/dashboard/data?repo=one&refresh=observe');
