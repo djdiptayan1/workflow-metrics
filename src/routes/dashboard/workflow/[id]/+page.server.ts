@@ -11,6 +11,7 @@ import { AI_PROVIDER_LABELS, AI_PROVIDER_MODELS, type AIProvider } from '$lib/se
 import { getGitHubAccessToken, hasAiApiKey } from '$lib/server/secrets';
 import {
 	acquireSyncLock,
+	getAllTimeImportCheckpoint,
 	getWorkflowDetailSnapshot,
 	getWorkflowRuns,
 	releaseSyncLock,
@@ -95,7 +96,6 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 		: 'all available history';
 
 	const octokit = createOctokit(accessToken);
-	const plan = await getGitHubOwnerPlan(octokit, ownerParam);
 
 	try {
 		const provider = (settings?.ai_provider ?? 'openai') as AIProvider;
@@ -120,9 +120,22 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 			averageDurationDescription,
 			actionsLookback
 		});
+		if (actionsLookback === 'all') {
+			try {
+				if (await getAllTimeImportCheckpoint(user.id, ownerParam, repoParam)) {
+					if (snapshot) return response(snapshot.data);
+					throw error(503, 'Workflow cache is refreshing. Please retry.');
+				}
+			} catch (cause) {
+				if (snapshot) return response(snapshot.data);
+				throw cause;
+			}
+		}
 		if (snapshot && !snapshot.isStale) return response(snapshot.data);
 
-		const buildAndCache = async (refreshRuns: boolean) => {
+		const buildAndCache = async () => {
+			const sourceUpdatedAt = new Date().toISOString();
+			const plan = await getGitHubOwnerPlan(octokit, ownerParam);
 			const cachedRuns = await getWorkflowRuns(
 				user.id,
 				ownerParam,
@@ -131,10 +144,10 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 				workflowId
 			);
 			const created = lookbackDays
-				? `>=${new Date(Date.now() - lookbackDays * 86_400_000).toISOString().slice(0, 10)}`
+				? `>=${new Date(Date.now() - lookbackDays * 86_400_000).toISOString()}`
 				: undefined;
 			let fetchedRuns =
-				refreshRuns && cachedRuns.length > 0
+				cachedRuns.length > 0
 					? await fetchIncrementalSingleWorkflowRuns(
 							octokit,
 							ownerParam,
@@ -146,7 +159,7 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 					: cachedRuns;
 			const detailData = await buildWorkflowDetailData(octokit, ownerParam, repoParam, workflowId, {
 				days: lookbackDays,
-				cachedRuns: fetchedRuns.length > 0 ? fetchedRuns : undefined,
+				cachedRuns: cachedRuns.length > 0 ? fetchedRuns : undefined,
 				cacheUserId: user.id,
 				averageDurationWindow,
 				onRunsFetched: (runs) => {
@@ -163,16 +176,21 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 					projectedRuns: detailData.completedRunCount
 				}
 			);
-			if (refreshRuns || cachedRuns.length === 0) {
-				await storeSingleWorkflowRuns(
-					user.id,
-					ownerParam,
-					repoParam,
-					actionsLookback,
-					workflowId,
-					fetchedRuns
-				);
+			if (
+				actionsLookback === 'all' &&
+				(await getAllTimeImportCheckpoint(user.id, ownerParam, repoParam))
+			) {
+				if (snapshot) return compactDetailData(snapshot.data);
+				throw error(503, 'Workflow cache is refreshing. Please retry.');
 			}
+			await storeSingleWorkflowRuns(
+				user.id,
+				ownerParam,
+				repoParam,
+				actionsLookback,
+				workflowId,
+				fetchedRuns
+			);
 			const compactDetail = compactDetailData(detailData);
 			await setWorkflowDetailSnapshot(
 				user.id,
@@ -181,7 +199,8 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 				actionsLookback,
 				workflowId,
 				averageDurationWindow,
-				compactDetail
+				compactDetail,
+				sourceUpdatedAt
 			);
 			return compactDetail;
 		};
@@ -195,7 +214,7 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 				scope
 			).catch(() => null);
 			if (token) {
-				const refresh = buildAndCache(true)
+				const refresh = buildAndCache()
 					.catch((cause) => console.warn('[workflow-detail] Background refresh failed', cause))
 					.finally(() =>
 						releaseSyncLock(user.id, ownerParam, repoParam, actionsLookback, token, scope).catch(
@@ -212,7 +231,7 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 		if (!token) throw error(503, 'Workflow cache is refreshing. Please retry.');
 		let detailData;
 		try {
-			detailData = await buildAndCache(false);
+			detailData = await buildAndCache();
 		} finally {
 			await releaseSyncLock(user.id, ownerParam, repoParam, actionsLookback, token, scope).catch(
 				() => {}

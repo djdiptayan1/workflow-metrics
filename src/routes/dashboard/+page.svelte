@@ -1,6 +1,12 @@
 <script lang="ts">
 	import type { PageData } from './$types';
 	import type { DashboardData } from '$lib/types/metrics';
+	import {
+		dashboardSnapshot,
+		observeDashboardRefresh,
+		waitForDashboardRetry,
+		type DashboardSnapshot
+	} from '$lib/dashboard-refresh';
 	import { goto } from '$app/navigation';
 	import MetricCard from '$lib/components/dashboard/MetricCard.svelte';
 	import RunHistoryChart from '$lib/components/dashboard/RunHistoryChart.svelte';
@@ -24,10 +30,12 @@
 
 	// Dashboard data for all history available through the GitHub Actions API.
 	let dashboardData = $state<DashboardData | null>(null);
+	let dashboardSnapshotAt = $state<string | null>(null);
 	// True only during the initial load (before we have any data to show)
 	let initialLoading = $state(true);
-	// True when the data shown is stale (served from cache older than TTL)
-	let isStale = $state(false);
+	// Background observation is bounded independently of source freshness.
+	let refreshStatus = $state<'idle' | 'refreshing' | 'failed' | 'timeout'>('idle');
+	let dashboardLoadController: AbortController | null = null;
 	let errorMessage = $state<string | null>(null);
 	// Bumped by the Retry button to re-trigger the load effect without changing repo.
 	let retryToken = $state(0);
@@ -71,7 +79,7 @@
 
 	/**
 	 * Fetch dashboard data for a given number of days.
-	 * Returns { data, isStale } or throws on error.
+	 * Returns the snapshot and refresh metadata or throws on error.
 	 */
 	async function fetchDashboardData(
 		owner: string,
@@ -79,7 +87,7 @@
 		days: number | 'all',
 		signal: AbortSignal,
 		onProgress?: (fetched: number, total: number) => void
-	): Promise<{ data: DashboardData; isStale: boolean }> {
+	): Promise<DashboardSnapshot<DashboardData>> {
 		const endpoint = `/api/dashboard/data?owner=${encodeURIComponent(owner)}&repo=${encodeURIComponent(name)}&days=${days}`;
 
 		// Try SSE first for cache-miss case (gives us progress events)
@@ -94,7 +102,7 @@
 				retryAfterMs?: number;
 			};
 			onProgress?.(pending.importedRuns ?? 0, pending.expectedRuns ?? 0);
-			await new Promise((resolve) => setTimeout(resolve, pending.retryAfterMs ?? 1_000));
+			await waitForDashboardRetry(pending.retryAfterMs ?? 1_000, signal);
 			return fetchDashboardData(owner, name, days, signal, onProgress);
 		}
 
@@ -113,13 +121,12 @@
 			throw new Error(msg);
 		}
 
-		const stale = res.headers.get('X-Data-Stale') === 'true';
 		const contentType = res.headers.get('Content-Type') ?? '';
 
 		// JSON response (cache hit)
 		if (!contentType.includes('text/event-stream')) {
 			const d = (await res.json()) as DashboardData;
-			return { data: d, isStale: stale };
+			return dashboardSnapshot(res, d);
 		}
 
 		// SSE stream (cache miss — parse progress events)
@@ -129,58 +136,93 @@
 		const decoder = new TextDecoder();
 		let buffer = '';
 
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			buffer += decoder.decode(value, { stream: true });
+		const cancelReader = () => {
+			void reader.cancel().catch(() => {});
+		};
+		signal.addEventListener('abort', cancelReader, { once: true });
+		try {
+			while (true) {
+				signal.throwIfAborted();
+				const { done, value } = await reader.read();
+				signal.throwIfAborted();
+				if (done) break;
+				buffer += decoder.decode(value, { stream: true });
 
-			// Parse complete SSE messages (separated by double newline)
-			const messages = buffer.split('\n\n');
-			buffer = messages.pop() ?? '';
+				// Parse complete SSE messages (separated by double newline)
+				const messages = buffer.split('\n\n');
+				buffer = messages.pop() ?? '';
 
-			for (const msg of messages) {
-				if (!msg.trim()) continue;
-				const eventMatch = msg.match(/^event:\s*(.+)$/m);
-				const dataMatch = msg.match(/^data:\s*(.+)$/m);
-				if (!eventMatch || !dataMatch) continue;
+				for (const msg of messages) {
+					if (!msg.trim()) continue;
+					const eventMatch = msg.match(/^event:\s*(.+)$/m);
+					const dataMatch = msg.match(/^data:\s*(.+)$/m);
+					if (!eventMatch || !dataMatch) continue;
 
-				const eventName = eventMatch[1].trim();
-				let payload: unknown;
-				try {
-					payload = JSON.parse(dataMatch[1]);
-				} catch {
-					continue;
-				}
-
-				if (eventName === 'progress') {
-					const p = payload as { phase: string; fetched?: number; total?: number };
-					if (p.phase === 'fetching' && p.fetched !== undefined && p.total !== undefined) {
-						onProgress?.(p.fetched, p.total);
-					} else if (p.phase === 'repairing') {
-						loadPhase = 'repairing';
-					} else if (p.phase === 'computing') {
-						loadPhase = 'computing';
+					const eventName = eventMatch[1].trim();
+					let payload: unknown;
+					try {
+						payload = JSON.parse(dataMatch[1]);
+					} catch {
+						continue;
 					}
-				} else if (eventName === 'complete') {
-					return { data: payload as DashboardData, isStale: false };
-				} else if (eventName === 'continue') {
-					const next = payload as {
-						importedRuns?: number;
-						expectedRuns?: number;
-						retryAfterMs?: number;
-					};
-					onProgress?.(next.importedRuns ?? 0, next.expectedRuns ?? 0);
-					await reader.cancel();
-					await new Promise((resolve) => setTimeout(resolve, next.retryAfterMs ?? 250));
-					return fetchDashboardData(owner, name, days, signal, onProgress);
-				} else if (eventName === 'error') {
-					const e = payload as { message?: string };
-					throw new Error(e.message ?? 'Failed to load dashboard data.');
+
+					if (eventName === 'progress') {
+						const p = payload as { phase: string; fetched?: number; total?: number };
+						if (p.phase === 'fetching' && p.fetched !== undefined && p.total !== undefined) {
+							onProgress?.(p.fetched, p.total);
+						} else if (p.phase === 'repairing') {
+							loadPhase = 'repairing';
+						} else if (p.phase === 'computing') {
+							loadPhase = 'computing';
+						}
+					} else if (eventName === 'complete') {
+						return { ...dashboardSnapshot(res, payload as DashboardData), isStale: false };
+					} else if (eventName === 'continue') {
+						const next = payload as {
+							importedRuns?: number;
+							expectedRuns?: number;
+							retryAfterMs?: number;
+						};
+						onProgress?.(next.importedRuns ?? 0, next.expectedRuns ?? 0);
+						await reader.cancel();
+						await waitForDashboardRetry(next.retryAfterMs ?? 250, signal);
+						return fetchDashboardData(owner, name, days, signal, onProgress);
+					} else if (eventName === 'error') {
+						const e = payload as { message?: string };
+						throw new Error(e.message ?? 'Failed to load dashboard data.');
+					}
 				}
 			}
-		}
 
-		throw new Error('SSE stream ended without a complete event');
+			throw new Error('SSE stream ended without a complete event');
+		} finally {
+			signal.removeEventListener('abort', cancelReader);
+			// An errored or aborted stream may reject cancellation; always release its lock.
+			await reader.cancel().catch(() => {});
+			reader.releaseLock();
+		}
+	}
+
+	async function observeRefresh(
+		owner: string,
+		name: string,
+		days: number | 'all',
+		result: DashboardSnapshot<DashboardData>,
+		signal: AbortSignal
+	) {
+		signal.throwIfAborted();
+		refreshStatus = result.isStale ? 'refreshing' : 'idle';
+		try {
+			const endpoint = `/api/dashboard/data?owner=${encodeURIComponent(owner)}&repo=${encodeURIComponent(name)}&days=${days}`;
+			const observed = await observeDashboardRefresh(endpoint, result, signal);
+			signal.throwIfAborted();
+			dashboardData = observed.snapshot.data;
+			dashboardSnapshotAt = observed.snapshot.snapshotAt;
+			refreshStatus = observed.status === 'complete' ? 'idle' : observed.status;
+		} catch {
+			if (signal.aborted) return;
+			refreshStatus = 'failed';
+		}
 	}
 
 	$effect(() => {
@@ -189,42 +231,42 @@
 		void retryToken; // dependency only — re-runs this effect when Retry is clicked
 
 		initialLoading = true;
-		isStale = false;
+		refreshStatus = 'idle';
+		doraRefreshController?.abort();
 		errorMessage = null;
 		dashboardData = null;
+		dashboardSnapshotAt = null;
 		loadPhase = 'connecting';
 		progressFetched = 0;
 		progressTotal = 0;
 		clearProgressTimer();
 
 		const ac = new AbortController();
+		dashboardLoadController = ac;
+		const days = data.actionsLookback;
 		startProgressTimer();
 
 		(async () => {
 			try {
 				loadPhase = 'connecting';
-				const result = await fetchDashboardData(
-					owner,
-					name,
-					data.actionsLookback,
-					ac.signal,
-					(fetched, total) => {
-						loadPhase = 'fetching';
-						progressFetched = fetched;
-						progressTotal = total;
-					}
-				);
+				const result = await fetchDashboardData(owner, name, days, ac.signal, (fetched, total) => {
+					loadPhase = 'fetching';
+					progressFetched = fetched;
+					progressTotal = total;
+				});
 
 				// Guard against stale effect (repo changed mid-flight)
+				if (ac.signal.aborted) return;
 				if (data.selectedRepo.owner !== owner || data.selectedRepo.name !== name) return;
 
 				dashboardData = result.data;
-				isStale = result.isStale;
+				dashboardSnapshotAt = result.snapshotAt;
 				initialLoading = false;
 				loadPhase = null;
 				clearProgressTimer();
+				await observeRefresh(owner, name, days, result, ac.signal);
 			} catch (e: unknown) {
-				if ((e as { name?: string }).name === 'AbortError') return;
+				if (ac.signal.aborted || (e as { name?: string }).name === 'AbortError') return;
 				if (data.selectedRepo.owner !== owner || data.selectedRepo.name !== name) return;
 				errorMessage = e instanceof Error ? e.message : 'Failed to load dashboard data.';
 				initialLoading = false;
@@ -235,6 +277,7 @@
 
 		return () => {
 			ac.abort();
+			doraRefreshController?.abort();
 			clearProgressTimer();
 		};
 	});
@@ -242,12 +285,17 @@
 	function switchRepo(fullName: string) {
 		const found = data.repos.find((r) => r.full_name === fullName);
 		if (found) {
+			dashboardLoadController?.abort();
+			doraRefreshController?.abort();
 			goto(`/dashboard?owner=${found.owner}&repo=${found.name}`);
 		}
 	}
 
 	async function handleSaveDoraWorkflows(selectedIds: number[]) {
 		if (!dashboardData) return;
+		const owner = data.selectedRepo.owner;
+		const name = data.selectedRepo.name;
+		const days = dashboardData.isAllTime ? 'all' : dashboardData.timeWindowDays;
 
 		const workflows = dashboardData.workflowMetrics
 			.filter((w) => selectedIds.includes(w.workflowId))
@@ -271,22 +319,25 @@
 		}
 
 		// Refresh dashboard data to get updated DORA metrics
+		if (data.selectedRepo.owner !== owner || data.selectedRepo.name !== name) return;
+		dashboardLoadController?.abort();
 		doraRefreshController?.abort();
 		doraRefreshController = new AbortController();
-		const owner = data.selectedRepo.owner;
-		const name = data.selectedRepo.name;
 		const refreshController = doraRefreshController;
-		const result = await fetchDashboardData(
-			owner,
-			name,
-			dashboardData.isAllTime ? 'all' : dashboardData.timeWindowDays,
-			refreshController.signal
-		);
-		if (refreshController.signal.aborted) return;
-		if (doraRefreshController !== refreshController) return;
-		if (data.selectedRepo.owner !== owner || data.selectedRepo.name !== name) return;
-		dashboardData = result.data;
-		isStale = result.isStale;
+		refreshStatus = 'refreshing';
+		try {
+			const result = await fetchDashboardData(owner, name, days, refreshController.signal);
+			if (refreshController.signal.aborted) return;
+			if (doraRefreshController !== refreshController) return;
+			if (data.selectedRepo.owner !== owner || data.selectedRepo.name !== name) return;
+			dashboardData = result.data;
+			dashboardSnapshotAt = result.snapshotAt;
+			await observeRefresh(owner, name, days, result, refreshController.signal);
+		} catch (error) {
+			if (refreshController.signal.aborted) return;
+			refreshStatus = 'failed';
+			throw error;
+		}
 	}
 
 	$effect(() => {
@@ -324,12 +375,20 @@
 			<h1 class="text-foreground text-xl font-semibold">{data.selectedRepo.full_name}</h1>
 			<div class="flex items-center gap-2">
 				<p class="text-muted-foreground text-sm">GitHub Actions · {timeWindowLabel}</p>
-				{#if isStale}
+				{#if refreshStatus !== 'idle'}
 					<span
 						class="bg-muted text-muted-foreground inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs"
+						role="status"
+						aria-live="polite"
 					>
-						<span class="size-1.5 animate-pulse rounded-full bg-amber-400"></span>
-						Updating…
+						{#if refreshStatus === 'refreshing'}
+							<span class="size-1.5 animate-pulse rounded-full bg-amber-400"></span>
+							Refreshing…
+						{:else if refreshStatus === 'failed'}
+							Refresh failed · showing cached data
+						{:else}
+							Refresh taking longer than expected · showing cached data
+						{/if}
 					</span>
 				{/if}
 			</div>
@@ -959,6 +1018,7 @@
 			repo={dashboardData.repo}
 			serverPagination
 			lookback={data.actionsLookback}
+			refreshKey={dashboardSnapshotAt}
 		/>
 	{/if}
 </div>

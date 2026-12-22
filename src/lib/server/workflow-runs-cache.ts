@@ -23,6 +23,7 @@ const CHUNK_SIZE = 500;
 interface StoredSnapshot {
 	dashboardData: DashboardData;
 	fetchedAt: string;
+	sourceUpdatedAt: string;
 	doraWorkflowIds: number[];
 }
 
@@ -30,6 +31,7 @@ export interface CachedDashboardSnapshot {
 	dashboardData: DashboardData;
 	isStale: boolean;
 	fetchedAt: string;
+	sourceUpdatedAt: string;
 }
 
 export interface PaginatedRuns {
@@ -72,6 +74,8 @@ function keys(
 		detailSnapshot: (workflowId: number) =>
 			`${base}:snapshot:${lookback}:avg:${averageDurationWindow}:workflow:${workflowId}`,
 		lock: (scope: string) => `${base}:lock:${lookback}:${part(scope)}`,
+		sourceUpdatedAt: (scope: string) => `${base}:source-updated-at:${lookback}:${part(scope)}`,
+		refreshFailed: `${base}:refresh-failed:${lookback}`,
 		importCheckpoint: `${base}:import:${lookback}`,
 		reconciledAt: `${base}:reconciled-at:${lookback}`,
 		workflowFile: (path: string) => `${base}:workflow-file:${encodeURIComponent(path)}`
@@ -245,10 +249,14 @@ export async function getDashboardSnapshot(
 		}
 		const age = Date.now() - Date.parse(snapshot.fetchedAt);
 		if (!Number.isFinite(age) || age > STALE_TTL_MS) return null;
+		if (typeof snapshot.sourceUpdatedAt !== 'string') return null;
+		const sourceAge = Date.now() - Date.parse(snapshot.sourceUpdatedAt);
+		if (!Number.isFinite(sourceAge)) return null;
 		return {
 			dashboardData: snapshot.dashboardData,
-			isStale: age > freshnessMs,
-			fetchedAt: snapshot.fetchedAt
+			isStale: sourceAge > freshnessMs,
+			fetchedAt: snapshot.fetchedAt,
+			sourceUpdatedAt: snapshot.sourceUpdatedAt
 		};
 	} catch {
 		return null;
@@ -262,12 +270,14 @@ export async function setDashboardSnapshot(
 	lookback: ActionsLookback,
 	averageDurationWindow: AverageDurationWindow,
 	dashboardData: DashboardData,
-	doraWorkflowIds: number[]
+	doraWorkflowIds: number[],
+	sourceUpdatedAt: string
 ): Promise<void> {
 	const client = await redis();
 	const snapshot: StoredSnapshot = {
 		dashboardData,
 		fetchedAt: new Date().toISOString(),
+		sourceUpdatedAt,
 		doraWorkflowIds
 	};
 	await client.set(
@@ -362,7 +372,11 @@ export async function getWorkflowDetailSnapshot(
 	).get(keys(userId, owner, repo, lookback, averageDurationWindow).detailSnapshot(workflowId));
 	if (!raw) return null;
 	try {
-		const parsed = JSON.parse(raw) as { data: WorkflowDetailData; fetchedAt: string };
+		const parsed = JSON.parse(raw) as {
+			data: WorkflowDetailData;
+			fetchedAt: string;
+			sourceUpdatedAt: string;
+		};
 		if (
 			!parsed.data.actionsCostEstimate ||
 			parsed.data.actionsCostEstimate.basis !== 'sampled-jobs' ||
@@ -371,7 +385,10 @@ export async function getWorkflowDetailSnapshot(
 			return null;
 		const age = Date.now() - Date.parse(parsed.fetchedAt);
 		if (!Number.isFinite(age) || age > STALE_TTL_MS) return null;
-		return { data: parsed.data, isStale: age > freshnessMs };
+		if (typeof parsed.sourceUpdatedAt !== 'string') return null;
+		const sourceAge = Date.now() - Date.parse(parsed.sourceUpdatedAt);
+		if (!Number.isFinite(sourceAge)) return null;
+		return { data: parsed.data, isStale: sourceAge > freshnessMs };
 	} catch {
 		return null;
 	}
@@ -384,13 +401,14 @@ export async function setWorkflowDetailSnapshot(
 	lookback: ActionsLookback,
 	workflowId: number,
 	averageDurationWindow: AverageDurationWindow,
-	data: WorkflowDetailData
+	data: WorkflowDetailData,
+	sourceUpdatedAt: string
 ): Promise<void> {
 	await (
 		await redis()
 	).set(
 		keys(userId, owner, repo, lookback, averageDurationWindow).detailSnapshot(workflowId),
-		JSON.stringify({ data, fetchedAt: new Date().toISOString() }),
+		JSON.stringify({ data, fetchedAt: new Date().toISOString(), sourceUpdatedAt }),
 		{ PX: STALE_TTL_MS }
 	);
 }
@@ -405,6 +423,9 @@ export async function getWorkflowRuns(
 	const client = await redis();
 	const cacheKeys = keys(userId, owner, repo, lookback);
 	const index = workflowId ? cacheKeys.workflowIndex(workflowId) : cacheKeys.repoIndex;
+	if (lookback !== 'all') {
+		await client.zRemRangeByScore(index, '-inf', `(${Date.now() - Number(lookback) * 86_400_000}`);
+	}
 	const ids = await client.zRange(index, 0, -1, { REV: true });
 	return readRuns(client, cacheKeys.runs, ids);
 }
@@ -421,11 +442,65 @@ export async function getPaginatedRuns(
 	const client = await redis();
 	const cacheKeys = keys(userId, owner, repo, lookback);
 	const index = workflowId ? cacheKeys.workflowIndex(workflowId) : cacheKeys.repoIndex;
+	if (lookback !== 'all') {
+		await client.zRemRangeByScore(index, '-inf', `(${Date.now() - Number(lookback) * 86_400_000}`);
+	}
 	const total = await client.zCard(index);
 	const start = (page - 1) * pageSize;
 	const ids = await client.zRange(index, start, start + pageSize - 1, { REV: true });
 	const runs = await readRuns(client, cacheKeys.runs, ids);
 	return { items: runs.map(recentRun), total, page, pageSize };
+}
+
+export async function getWorkflowSourceUpdatedAt(
+	userId: string,
+	owner: string,
+	repo: string,
+	lookback: ActionsLookback,
+	scope = 'repo'
+): Promise<string | null> {
+	return (await redis()).get(keys(userId, owner, repo, lookback).sourceUpdatedAt(scope));
+}
+
+export async function setWorkflowSourceUpdatedAt(
+	userId: string,
+	owner: string,
+	repo: string,
+	lookback: ActionsLookback,
+	sourceUpdatedAt: string,
+	scope = 'repo'
+): Promise<void> {
+	const client = await redis();
+	const cacheKeys = keys(userId, owner, repo, lookback);
+	await client.set(cacheKeys.sourceUpdatedAt(scope), sourceUpdatedAt);
+	if (part(scope) === 'repo') await client.del(cacheKeys.refreshFailed);
+}
+
+export async function getDashboardRefreshState(
+	userId: string,
+	owner: string,
+	repo: string,
+	lookback: ActionsLookback
+): Promise<'running' | 'failed' | 'idle'> {
+	const client = await redis();
+	const cacheKeys = keys(userId, owner, repo, lookback);
+	if (await client.get(cacheKeys.lock('repo'))) return 'running';
+	if (await client.get(cacheKeys.refreshFailed)) return 'failed';
+	if (lookback === 'all' && (await client.get(cacheKeys.importCheckpoint))) return 'running';
+	return 'idle';
+}
+
+export async function setDashboardRefreshFailed(
+	userId: string,
+	owner: string,
+	repo: string,
+	lookback: ActionsLookback
+): Promise<void> {
+	await (
+		await redis()
+	).set(keys(userId, owner, repo, lookback).refreshFailed, new Date().toISOString(), {
+		PX: 60_000
+	});
 }
 
 export async function acquireSyncLock(

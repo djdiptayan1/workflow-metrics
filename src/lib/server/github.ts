@@ -30,8 +30,8 @@ import {
 } from '$lib/server/run-timing';
 import { getCachedWorkflowFile, setCachedWorkflowFile } from '$lib/server/workflow-runs-cache';
 
-export function createOctokit(accessToken: string): Octokit {
-	return new Octokit({ auth: accessToken });
+export function createOctokit(accessToken: string, signal?: AbortSignal): Octokit {
+	return new Octokit({ auth: accessToken, ...(signal ? { request: { signal } } : {}) });
 }
 
 /** Detect 401 / Bad credentials from GitHub API (e.g. after OAuth was reset). */
@@ -171,8 +171,23 @@ function rateLimitDelayMs(cause: unknown, attempt: number): number {
 	return Math.min(60_000 * 2 ** attempt, 300_000);
 }
 
-function sleep(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	if (!signal) {
+		setTimeout(resolve, ms);
+		return promise;
+	}
+	const onAbort = () => {
+		clearTimeout(timer);
+		reject(signal.reason);
+	};
+	const timer = setTimeout(() => {
+		signal.removeEventListener('abort', onAbort);
+		resolve();
+	}, ms);
+	signal.addEventListener('abort', onAbort, { once: true });
+	return promise;
 }
 
 async function mapLimit<T, R>(
@@ -198,15 +213,19 @@ async function requestWorkflowRunsForRepo(
 	owner: string,
 	repo: string,
 	state: WorkflowRunRequestState,
-	options: { per_page: number; page: number }
+	options: { per_page: number; page: number },
+	signal?: AbortSignal
 ) {
-	const requestOnce = () =>
-		octokit.rest.actions.listWorkflowRunsForRepo({
+	const requestOnce = () => {
+		signal?.throwIfAborted();
+		return octokit.rest.actions.listWorkflowRunsForRepo({
 			owner,
 			repo,
 			...options,
-			exclude_pull_requests: true
+			exclude_pull_requests: true,
+			...(signal ? { request: { signal } } : {})
 		});
+	};
 	const requestQueued = () => {
 		if (!state.serial) return requestOnce();
 		const queued = state.serialTail.then(requestOnce, requestOnce);
@@ -225,11 +244,12 @@ async function requestWorkflowRunsForRepo(
 			if (Number.isFinite(remaining)) state.rateLimitRemaining = remaining;
 			return response;
 		} catch (cause) {
+			signal?.throwIfAborted();
 			const status = errorStatus(cause);
 			if ((status !== 403 && status !== 429) || attempt >= MAX_RATE_LIMIT_RETRIES) throw cause;
 			state.serial = true;
 			state.retries++;
-			await sleep(rateLimitDelayMs(cause, attempt));
+			await sleep(rateLimitDelayMs(cause, attempt), signal);
 		}
 	}
 }
@@ -247,8 +267,10 @@ export async function fetchWorkflowRunPageChunk(
 	repo: string,
 	startPage: number,
 	maxPages: number,
-	onProgress?: ProgressCallback
+	onProgress?: ProgressCallback,
+	signal?: AbortSignal
 ): Promise<WorkflowRunPageChunk> {
+	signal?.throwIfAborted();
 	const state: WorkflowRunRequestState = {
 		serial: false,
 		serialTail: Promise.resolve(),
@@ -256,10 +278,15 @@ export async function fetchWorkflowRunPageChunk(
 		rateLimitRemaining: null
 	};
 	const firstPage = Math.max(1, startPage);
-	const first = await requestWorkflowRunsForRepo(octokit, owner, repo, state, {
-		per_page: WORKFLOW_RUN_PAGE_SIZE,
-		page: firstPage
-	});
+	const first = await requestWorkflowRunsForRepo(
+		octokit,
+		owner,
+		repo,
+		state,
+		{ per_page: WORKFLOW_RUN_PAGE_SIZE, page: firstPage },
+		signal
+	);
+	signal?.throwIfAborted();
 	const expectedRuns = first.data.total_count ?? first.data.workflow_runs.length;
 	const lastPage = Math.max(1, Math.ceil(expectedRuns / WORKFLOW_RUN_PAGE_SIZE));
 	const endPage = Math.min(lastPage, firstPage + Math.max(1, maxPages) - 1);
@@ -272,15 +299,21 @@ export async function fetchWorkflowRunPageChunk(
 	onProgress?.(pages.get(firstPage)?.length ?? 0, expectedRuns, firstPage);
 
 	for (let page = firstPage + 1; page <= endPage; page += WORKFLOW_RUN_CONCURRENCY) {
+		signal?.throwIfAborted();
 		const pageNumbers = Array.from(
 			{ length: Math.min(WORKFLOW_RUN_CONCURRENCY, endPage - page + 1) },
 			(_, index) => page + index
 		);
 		const batch = await mapLimit(pageNumbers, WORKFLOW_RUN_CONCURRENCY, async (pageNumber) => {
-			const { data } = await requestWorkflowRunsForRepo(octokit, owner, repo, state, {
-				per_page: WORKFLOW_RUN_PAGE_SIZE,
-				page: pageNumber
-			});
+			const { data } = await requestWorkflowRunsForRepo(
+				octokit,
+				owner,
+				repo,
+				state,
+				{ per_page: WORKFLOW_RUN_PAGE_SIZE, page: pageNumber },
+				signal
+			);
+			signal?.throwIfAborted();
 			const runs = ((data.workflow_runs ?? []) as unknown as GitHubWorkflowRun[]).map(
 				normalizeWorkflowRun
 			);
@@ -294,6 +327,7 @@ export async function fetchWorkflowRunPageChunk(
 		for (const [pageNumber, runs] of batch) pages.set(pageNumber, runs);
 	}
 
+	signal?.throwIfAborted();
 	return {
 		runs: uniqueSortedRuns([...pages.values()].flat()),
 		expectedRuns,
@@ -550,10 +584,12 @@ export async function fetchIncrementalWorkflowRunsForRepo(
 	created?: string,
 	onProgress?: ProgressCallback
 ): Promise<GitHubWorkflowRun[]> {
-	const cached = new Map(cachedRuns.map((run) => [run.id, run]));
+	const cutoff = createdCutoff(created);
+	const cached = new Map(
+		cachedRuns.filter((run) => !isBeforeCutoff(run, cutoff)).map((run) => [run.id, run])
+	);
 	let page = 1;
 	let fetched = 0;
-	const cutoff = createdCutoff(created);
 	while (true) {
 		const { data } = await octokit.rest.actions.listWorkflowRunsForRepo({
 			owner,
@@ -644,8 +680,10 @@ export async function fetchIncrementalSingleWorkflowRuns(
 	cachedRuns: GitHubWorkflowRun[],
 	created?: string
 ): Promise<GitHubWorkflowRun[]> {
-	const cached = new Map(cachedRuns.map((run) => [run.id, run]));
 	const cutoff = createdCutoff(created);
+	const cached = new Map(
+		cachedRuns.filter((run) => !isBeforeCutoff(run, cutoff)).map((run) => [run.id, run])
+	);
 	let page = 1;
 	while (true) {
 		const { data } = await octokit.rest.actions.listWorkflowRuns({
@@ -865,15 +903,34 @@ function computeWorkflowMetrics(
 	};
 }
 
-function buildRunTrend(runs: GitHubWorkflowRun[], days = 30): RunDataPoint[] {
-	const map = new Map<string, RunDataPoint>();
-
-	for (let i = days - 1; i >= 0; i--) {
-		const d = new Date();
-		d.setDate(d.getDate() - i);
-		const key = d.toISOString().slice(0, 10);
-		map.set(key, { date: key, success: 0, failure: 0, cancelled: 0, skipped: 0, total: 0 });
+function dailyTrendBuckets<T>(
+	days: number,
+	observationAt: number,
+	value: (date: string) => T
+): Map<string, T> {
+	const buckets = new Map<string, T>();
+	const firstDay = Math.floor((observationAt - days * 86_400_000) / 86_400_000);
+	const lastDay = Math.floor(observationAt / 86_400_000);
+	for (let day = firstDay; day <= lastDay; day++) {
+		const date = new Date(day * 86_400_000).toISOString().slice(0, 10);
+		buckets.set(date, value(date));
 	}
+	return buckets;
+}
+
+function buildRunTrend(
+	runs: GitHubWorkflowRun[],
+	days: number,
+	observationAt: number
+): RunDataPoint[] {
+	const map = dailyTrendBuckets<RunDataPoint>(days, observationAt, (date) => ({
+		date,
+		success: 0,
+		failure: 0,
+		cancelled: 0,
+		skipped: 0,
+		total: 0
+	}));
 
 	for (const run of runs) {
 		const key = (getRunTiming(run).startedAt ?? run.created_at).slice(0, 10);
@@ -889,9 +946,11 @@ function buildRunTrend(runs: GitHubWorkflowRun[], days = 30): RunDataPoint[] {
 	return Array.from(map.values());
 }
 
-const DAYS_WINDOW = 30;
-
-function computeDoraMetrics(runs: GitHubWorkflowRun[], doraWorkflowIds?: number[]): DoraMetrics {
+function computeDoraMetrics(
+	runs: GitHubWorkflowRun[],
+	days: number,
+	doraWorkflowIds?: number[]
+): DoraMetrics {
 	// Filter runs to only DORA workflows if specified
 	const filteredRuns =
 		doraWorkflowIds && doraWorkflowIds.length > 0
@@ -906,8 +965,8 @@ function computeDoraMetrics(runs: GitHubWorkflowRun[], doraWorkflowIds?: number[
 	);
 
 	// Deployment frequency: successful runs per week and per day
-	const perWeek = DAYS_WINDOW > 0 ? successCount / (DAYS_WINDOW / 7) : 0;
-	const perDay = DAYS_WINDOW > 0 ? successCount / DAYS_WINDOW : 0;
+	const perWeek = days > 0 ? successCount / (days / 7) : 0;
+	const perDay = days > 0 ? successCount / days : 0;
 
 	// Change failure rate: failures / (successes + failures) * 100
 	const deployCount = successCount + failureCount;
@@ -1052,7 +1111,12 @@ async function fetchWorkflowContent(
 		const content = atob(b64);
 		if (cacheUserId) await setCachedWorkflowFile(cacheUserId, owner, repo, path, content);
 		return content;
-	} catch {
+	} catch (cause) {
+		let cancellation = cause;
+		while (cancellation instanceof Error) {
+			if (cancellation.name === 'AbortError' || cancellation.name === 'TimeoutError') throw cause;
+			cancellation = cancellation.cause;
+		}
 		if (cacheUserId) await setCachedWorkflowFile(cacheUserId, owner, repo, path, null);
 		return null;
 	}
@@ -1185,6 +1249,7 @@ function computeMinutesOverview(
 	runs: GitHubWorkflowRun[],
 	workflows: GitHubWorkflow[],
 	days: number,
+	observationAt: number,
 	runnerInfoMap: Map<number, WorkflowRunnerInfo> = new Map()
 ): MinutesOverviewMetrics {
 	const completedRuns = runs.filter((r) => r.status === 'completed');
@@ -1196,12 +1261,7 @@ function computeMinutesOverview(
 	let wastedMinutes = 0;
 
 	// Daily trend map (pre-fill all days in the window)
-	const trendMap = new Map<string, number>();
-	for (let i = days - 1; i >= 0; i--) {
-		const d = new Date();
-		d.setDate(d.getDate() - i);
-		trendMap.set(d.toISOString().slice(0, 10), 0);
-	}
+	const trendMap = dailyTrendBuckets(days, observationAt, () => 0);
 
 	// Branch minutes map
 	const branchMinutesMap = new Map<string, number>();
@@ -1294,19 +1354,16 @@ interface MinutesDetailMetrics {
 function computeMinutesDetail(
 	runs: GitHubWorkflowRun[],
 	jobsPerRun: GitHubJob[][],
-	jobBreakdown: JobBreakdown[]
+	jobBreakdown: JobBreakdown[],
+	days: number,
+	observationAt: number
 ): MinutesDetailMetrics {
 	const completedRuns = runs.filter((r) => r.status === 'completed');
 
 	// Total minutes and waste from all runs in window (run-level)
 	let totalMinutes30d = 0;
 	let wastedMinutes = 0;
-	const trendMap = new Map<string, number>();
-	for (let i = 29; i >= 0; i--) {
-		const d = new Date();
-		d.setDate(d.getDate() - i);
-		trendMap.set(d.toISOString().slice(0, 10), 0);
-	}
+	const trendMap = dailyTrendBuckets(days, observationAt, () => 0);
 
 	for (const run of completedRuns) {
 		const minutes = runDurationMinutes(run);
@@ -1372,7 +1429,7 @@ function computeMinutesDetail(
 		.filter((j) => j.minutes > 0)
 		.sort((a, b) => b.minutes - a.minutes);
 
-	// Estimate billable for all 30 days using the avg multiplier from sampled jobs
+	// Estimate billable for the whole window using the avg multiplier from sampled jobs
 	const avgMultiplier = totalRawFromJobs > 0 ? totalBillableFromJobs / totalRawFromJobs : 1;
 	const billableMinutes30d = Math.round(totalMinutes30d * avgMultiplier);
 
@@ -1443,6 +1500,7 @@ export async function buildDashboardData(
 	repo: string,
 	options?: BuildDashboardDataOptions
 ): Promise<DashboardData> {
+	const observationAt = Date.now();
 	const {
 		onTiming,
 		cachedRuns,
@@ -1461,8 +1519,7 @@ export async function buildDashboardData(
 		onTiming?.(label, ms, meta);
 	};
 
-	const windowStart = isAllTime ? new Date(0) : new Date();
-	if (days !== null) windowStart.setDate(windowStart.getDate() - days);
+	const windowStart = new Date(days === null ? 0 : observationAt - days * 86_400_000);
 	const created = isAllTime ? undefined : `>=${windowStart.toISOString().slice(0, 10)}`;
 
 	let runs: GitHubWorkflowRun[];
@@ -1505,6 +1562,7 @@ export async function buildDashboardData(
 		timing('GitHub: Promise.all(workflows, runs, commits)', now() - parallelStart);
 	}
 
+	if (!isAllTime) runs = runs.filter((run) => !isBeforeCutoff(run, windowStart.getTime()));
 	await repairWorkflowRunTimings(octokit, owner, repo, runs, onRepairProgress);
 	if (cachedRuns == null) await onRunsFetched?.(runs);
 
@@ -1528,8 +1586,8 @@ export async function buildDashboardData(
 		? Math.max(
 				1,
 				Math.ceil(
-					(Date.now() -
-						Math.min(...runs.map((run) => new Date(run.created_at).getTime()), Date.now())) /
+					(observationAt -
+						Math.min(...runs.map((run) => new Date(run.created_at).getTime()), observationAt)) /
 						86_400_000
 				)
 			)
@@ -1543,11 +1601,11 @@ export async function buildDashboardData(
 	timing('compute: workflowMetrics', now() - computeStart, { workflows: workflows.length });
 
 	const trendStart = now();
-	const runTrend = buildRunTrend(runs, effectiveDays);
+	const runTrend = buildRunTrend(runs, effectiveDays, observationAt);
 	timing('compute: buildRunTrend', now() - trendStart, { runs: runs.length });
 
 	const doraStart = now();
-	const dora = computeDoraMetrics(runs, doraWorkflowIds);
+	const dora = computeDoraMetrics(runs, effectiveDays, doraWorkflowIds);
 	timing('compute: computeDoraMetrics', now() - doraStart, { runs: runs.length });
 
 	const runnerInfoStart = now();
@@ -1557,7 +1615,13 @@ export async function buildDashboardData(
 	});
 
 	const minutesStart = now();
-	const minutesMetrics = computeMinutesOverview(runs, workflows, effectiveDays, runnerInfoMap);
+	const minutesMetrics = computeMinutesOverview(
+		runs,
+		workflows,
+		effectiveDays,
+		observationAt,
+		runnerInfoMap
+	);
 	timing('compute: computeMinutesOverview', now() - minutesStart, { runs: runs.length });
 
 	const completedRuns = runs.filter((r) => r.status === 'completed');
@@ -1607,7 +1671,7 @@ export interface BuildWorkflowDetailDataOptions {
 	days?: number;
 	/** When set, skip fetching runs from GitHub and use this array instead (e.g. from cache). */
 	cachedRuns?: GitHubWorkflowRun[];
-	/** Called with the fetched runs when we hit GitHub (so the caller can cache them). */
+	/** Called after timing repair for fetched or cached runs so the caller can persist repairs. */
 	onRunsFetched?: (runs: GitHubWorkflowRun[]) => void | Promise<void>;
 	/** Called as corrupted listing timestamps are repaired from workflow attempts. */
 	onRepairProgress?: (completed: number, total: number) => void;
@@ -1624,6 +1688,7 @@ export async function buildWorkflowDetailData(
 	workflowId: number,
 	options?: BuildWorkflowDetailDataOptions
 ): Promise<WorkflowDetailData> {
+	const observationAt = Date.now();
 	const {
 		cachedRuns,
 		onRunsFetched,
@@ -1632,9 +1697,8 @@ export async function buildWorkflowDetailData(
 		days,
 		averageDurationWindow = 'recent_150'
 	} = options ?? {};
-	const created = days
-		? `>=${new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString().split('T')[0]}`
-		: undefined;
+	const cutoff = days ? observationAt - days * 86_400_000 : null;
+	const created = cutoff === null ? undefined : `>=${new Date(cutoff).toISOString()}`;
 	let runs: GitHubWorkflowRun[];
 	let workflows: GitHubWorkflow[];
 
@@ -1648,8 +1712,11 @@ export async function buildWorkflowDetailData(
 		]);
 	}
 
+	if (cutoff !== null) runs = runs.filter((run) => !isBeforeCutoff(run, cutoff));
+	// Timing repair mutates rows; keep caller-owned cached history unchanged.
+	if (cachedRuns != null) runs = runs.map((run) => ({ ...run }));
 	await repairWorkflowRunTimings(octokit, owner, repo, runs, onRepairProgress);
-	if (cachedRuns == null) await onRunsFetched?.(runs);
+	await onRunsFetched?.(runs);
 
 	const historicalRun = runs.find((run) => run.workflow_id === workflowId);
 	const workflow =
@@ -1668,15 +1735,14 @@ export async function buildWorkflowDetailData(
 			: undefined);
 	if (!workflow) throw new Error(`Workflow ${workflowId} not found`);
 
-	// Same "all available history" case buildDashboardData handles: without this, buildRunTrend's
-	// hardcoded 30-day default window silently drops every run older than 30 days from today.
+	// Keep the elapsed-day denominator separate from the inclusive daily chart buckets.
 	const effectiveDays = days
 		? days
 		: Math.max(
 				1,
 				Math.ceil(
-					(Date.now() -
-						Math.min(...runs.map((run) => new Date(run.created_at).getTime()), Date.now())) /
+					(observationAt -
+						Math.min(...runs.map((run) => new Date(run.created_at).getTime()), observationAt)) /
 						86_400_000
 				)
 			);
@@ -1730,7 +1796,13 @@ export async function buildWorkflowDetailData(
 
 	const metrics = computeWorkflowMetrics(workflow, runs, averageDurationWindow);
 
-	const minutesMetrics = computeMinutesDetail(runs, jobsPerRun, jobBreakdown);
+	const minutesMetrics = computeMinutesDetail(
+		runs,
+		jobsPerRun,
+		jobBreakdown,
+		effectiveDays,
+		observationAt
+	);
 
 	let jobGraphNodes: WorkflowJobNode[] = [];
 	let jobGraphEdges: WorkflowJobEdge[] = [];
@@ -1884,7 +1956,7 @@ export async function buildWorkflowDetailData(
 		workflowPath: workflow.path,
 		metrics,
 		durationTrend,
-		runHistory: buildRunTrend(runs, effectiveDays),
+		runHistory: buildRunTrend(runs, effectiveDays, observationAt),
 		jobBreakdown,
 		recentRuns: runsToRecentRuns(runs, workflows),
 		timingDataQuality: summarizeTimingQuality(runs),

@@ -11,7 +11,7 @@ An open-source dashboard for GitHub Actions metrics with AI-powered optimization
 
 - **Read-only GitHub OAuth login** — Sign in with GitHub using `repo` and `read:org` scopes to read repositories, Actions data, pull requests, and logs; the app does not write to repositories
 - **Repository overview dashboard** — Total runs, success rate, average duration, build minutes, skip rate, and DORA metrics across a selectable Actions history window
-- **DORA metrics** — Deployment Frequency, Lead Time for Changes, Change Failure Rate, and Mean Time to Recovery over the last 30 days
+- **DORA metrics** — Workflow-based Deployment Frequency, Lead Time for Changes, Change Failure Rate, and Mean Time to Recovery across the selected history window
 - **Run history + workflow-change markers** — Visual breakdown of success/failure/cancelled runs plus commit markers when workflow files changed
 - **Duration by workflow** — Bar chart comparing average duration across all workflows
 - **Build minutes + billable minutes** — Raw build minutes with billable estimate using GitHub-hosted runner multipliers (Linux ×1, Windows ×2, macOS ×10)
@@ -36,8 +36,9 @@ An open-source dashboard for GitHub Actions metrics with AI-powered optimization
 ### Workflow runs and metrics
 
 Workflow-run data and derived dashboard/workflow snapshots are stored in Redis, isolated by user,
-repository, and 7/30/90/all-history lookback. The refresh setting is a freshness policy, not browser
-polling.
+repository, and 7/30/90/all-history lookback. The refresh setting controls source-data freshness,
+not how recently a snapshot was calculated. An open dashboard briefly checks for completion after
+starting a background refresh; these checks do not start additional GitHub imports.
 
 | Cache condition                    | What the user receives                                 | GitHub workflow-run requests                                   |
 | ---------------------------------- | ------------------------------------------------------ | -------------------------------------------------------------- |
@@ -49,7 +50,10 @@ polling.
 Changing screens may call the application API again, but it does not repaginate GitHub runs while
 the snapshot is fresh. `realtime` permits a refresh on each visit; the other settings keep snapshots
 fresh for 5, 10, or 15 minutes. A weekly reconciliation catches older reruns or deletions. Responses
-include `X-Data-Cache` and `X-Data-Sync` headers for diagnosis. Workflow-file hits and known-missing
+include `X-Data-Cache`, `X-Data-Sync`, source/snapshot timestamps, and refresh-state headers for diagnosis.
+Completed all-time imports refresh incrementally; weekly full reconciliation remains resumable.
+Rolling windows exclude expired runs from analytics and pagination. Failed or slow background
+refreshes keep cached data visible with an explicit status. Workflow-file hits and known-missing
 files are cached for one hour.
 
 ### Pull requests

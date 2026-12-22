@@ -10,7 +10,8 @@
 		repo,
 		serverPagination = false,
 		lookback = '30',
-		workflowId
+		workflowId,
+		refreshKey = null
 	}: {
 		runs?: RecentRun[];
 		owner: string;
@@ -18,6 +19,7 @@
 		serverPagination?: boolean;
 		lookback?: '7' | '30' | '90' | 'all';
 		workflowId?: number;
+		refreshKey?: string | null;
 	} = $props();
 
 	let pageSize = $state(20);
@@ -42,6 +44,7 @@
 
 	$effect(() => {
 		if (!serverPagination) return;
+		void refreshKey;
 		const requestedPage = page;
 		const requestedPageSize = pageSize;
 		const controller = new AbortController();
@@ -61,6 +64,7 @@
 				};
 			})
 			.then((result) => {
+				if (controller.signal.aborted) return;
 				serverRuns = result.items;
 				serverTotal = result.total;
 			})
