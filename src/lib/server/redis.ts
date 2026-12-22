@@ -1,5 +1,5 @@
 import { createClient, type RedisClientType } from 'redis';
-import { env } from '$env/dynamic/private';
+import * as env from '$app/env/private';
 
 let client: RedisClientType | null = null;
 let connecting: Promise<RedisClientType> | null = null;

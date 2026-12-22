@@ -1,5 +1,5 @@
 import { redirect, error, isHttpError } from '@sveltejs/kit';
-import { env } from '$env/dynamic/private';
+import * as env from '$app/env/private';
 import { waitUntil } from '@vercel/functions';
 import {
 	createOctokit,

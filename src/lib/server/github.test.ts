@@ -20,22 +20,24 @@ import type { GitHubWorkflow, GitHubWorkflowRun, GitHubJob } from '$lib/types/gi
 
 // Mock Octokit
 vi.mock('@octokit/rest', () => ({
-	Octokit: vi.fn().mockImplementation(() => ({
-		request: vi.fn(),
-		paginate: vi.fn(async (method, options) => (await method(options)).data.workflows),
-		rest: {
-			actions: {
-				listRepoWorkflows: vi.fn(),
-				listWorkflowRunsForRepo: vi.fn(),
-				listWorkflowRuns: vi.fn(),
-				listJobsForWorkflowRun: vi.fn()
-			},
-			repos: {
-				listCommits: vi.fn(),
-				getContent: vi.fn()
+	Octokit: vi.fn().mockImplementation(function () {
+		return {
+			request: vi.fn(),
+			paginate: vi.fn(async (method, options) => (await method(options)).data.workflows),
+			rest: {
+				actions: {
+					listRepoWorkflows: vi.fn(),
+					listWorkflowRunsForRepo: vi.fn(),
+					listWorkflowRuns: vi.fn(),
+					listJobsForWorkflowRun: vi.fn()
+				},
+				repos: {
+					listCommits: vi.fn(),
+					getContent: vi.fn()
+				}
 			}
-		}
-	}))
+		};
+	})
 }));
 
 describe('createOctokit', () => {

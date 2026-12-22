@@ -1,9 +1,10 @@
 import { defineConfig } from 'vitest/config';
 import { sveltekit } from '@sveltejs/kit/vite';
 import tailwindcss from '@tailwindcss/vite';
+import kitConfig from './kit.config.js';
 
 export default defineConfig({
-	plugins: [tailwindcss(), sveltekit()],
+	plugins: [tailwindcss(), sveltekit(kitConfig)],
 	test: {
 		include: ['src/**/*.{test,spec}.{js,ts}'],
 		globals: true,
@@ -17,10 +18,7 @@ export default defineConfig({
 				branches: 70,
 				statements: 80
 			},
-			include: [
-				'src/lib/utils.ts',
-				'src/lib/server/*.ts'
-			],
+			include: ['src/lib/utils.ts', 'src/lib/server/*.ts'],
 			exclude: [
 				'**/*.d.ts',
 				'**/*.config.*',

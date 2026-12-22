@@ -5,15 +5,14 @@ const adapter = process.env.VERCEL
 	? vercelAdapter({ runtime: 'nodejs24.x', regions: ['bom1'], maxDuration: 300 })
 	: nodeAdapter();
 
-/** @type {import('@sveltejs/kit').Config} */
+/** @type {import('@sveltejs/kit/vite').Config} */
 const config = {
-	kit: {
-		adapter,
-		alias: {
-			$components: './src/lib/components',
-			$server: './src/lib/server',
-			$types: './src/lib/types'
-		}
+	adapter,
+	alias: {
+		$lib: './src/lib',
+		$components: './src/lib/components',
+		$server: './src/lib/server',
+		$types: './src/lib/types'
 	}
 };
 
