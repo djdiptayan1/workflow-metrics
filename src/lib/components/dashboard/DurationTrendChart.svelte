@@ -1,105 +1,150 @@
 <script lang="ts">
 	import type { DurationDataPoint } from '$lib/types/metrics';
 	import { formatDuration } from '$lib/utils';
+	import { sampleDurationTrend, timePosition } from './chart-data';
 
-	let { data }: { data: DurationDataPoint[] } = $props();
-
-	const width = 1000;
-	const height = 120;
-	const padding = { top: 16, right: 16, bottom: 28, left: 52 };
-	const chartWidth = $derived(width - padding.left - padding.right);
-	const chartHeight = $derived(height - padding.top - padding.bottom);
-
-	const completed = $derived(data.filter((d) => d.durationMs > 0));
-	const maxDur = $derived(Math.max(...completed.map((d) => d.durationMs), 1));
-	const minDur = $derived(Math.min(...completed.map((d) => d.durationMs), 0));
-
-	function x(i: number) {
-		if (completed.length <= 1) return padding.left + chartWidth / 2;
-		return padding.left + (i / (completed.length - 1)) * chartWidth;
+	let { data, originalCount = data.length }: { data: DurationDataPoint[]; originalCount?: number } =
+		$props();
+	const points = $derived(originalCount > data.length ? data : sampleDurationTrend(data));
+	const maxDur = $derived(points.reduce((max, point) => Math.max(max, point.durationMs), 1));
+	let selected = $state(0);
+	let tableOpen = $state(false);
+	const active = $derived(points[Math.min(selected, points.length - 1)]);
+	const width = 600;
+	const height = 200;
+	const left = 58;
+	const right = 18;
+	const top = 16;
+	const bottom = 32;
+	function x(point: DurationDataPoint) {
+		return (
+			left +
+			timePosition(point.startedAt, points[0].startedAt, points[points.length - 1].startedAt) *
+				(width - left - right)
+		);
 	}
-	function y(val: number) {
-		return padding.top + chartHeight - ((val - minDur) / (maxDur - minDur || 1)) * chartHeight;
+	function y(duration: number) {
+		return height - bottom - (duration / maxDur) * (height - top - bottom);
 	}
-
 	const linePath = $derived(
-		completed.map((d, i) => `${i === 0 ? 'M' : 'L'} ${x(i)} ${y(d.durationMs)}`).join(' ')
+		points
+			.map((point, index) => `${index === 0 ? 'M' : 'L'} ${x(point)} ${y(point.durationMs)}`)
+			.join(' ')
 	);
-
 </script>
 
-<div class="bg-card border border-border rounded-xl p-5 space-y-4">
-	<h2 class="text-sm font-semibold text-foreground">Duration Trend</h2>
-
-	{#if completed.length < 2}
-		<div class="flex items-center justify-center h-32 text-muted-foreground text-sm">
-			Not enough data to show trend
-		</div>
+<div class="bg-card border-border space-y-4 rounded-xl border p-5">
+	<h2 class="text-foreground text-sm font-semibold">Duration Trend</h2>
+	{#if points.length === 0}
+		<p class="text-muted-foreground text-sm">No run durations available</p>
 	{:else}
-		<svg viewBox="0 0 {width} {height}" class="w-full block" preserveAspectRatio="none">
-			<defs>
-				<linearGradient id="duration-trend-fill" x1="0" x2="0" y1="0" y2="1">
-					<stop offset="0%" stop-color="var(--color-primary)" stop-opacity="0.35" />
-					<stop offset="100%" stop-color="var(--color-primary)" stop-opacity="0" />
-				</linearGradient>
-			</defs>
-			<!-- Grid lines + y-axis labels -->
-			{#each [0, 0.25, 0.5, 0.75, 1] as pct (pct)}
-				<line
-					x1={padding.left}
-					y1={padding.top + chartHeight * (1 - pct)}
-					x2={width - padding.right}
-					y2={padding.top + chartHeight * (1 - pct)}
-					stroke="currentColor"
-					class="text-border"
-					stroke-width="0.5"
-					stroke-dasharray="4 4"
-				/>
-				<text
-					x={padding.left - 4}
-					y={padding.top + chartHeight * (1 - pct) + 3}
-					text-anchor="end"
-					font-size="8"
-					class="fill-muted-foreground"
+		<p class="text-muted-foreground text-xs">
+			{points.length} of {originalCount} runs plotted on a time-scaled axis.
+			{#if points.length < originalCount}Sample retains endpoints, duration highs/lows per bucket
+				and every non-success outcome; connecting lines are not intervening runs.{/if}
+		</p>
+		<div class="overflow-x-auto">
+			<svg
+				viewBox="0 0 {width} {height}"
+				class="block w-full min-w-[480px]"
+				role="img"
+				aria-label="Run duration over time. Colors indicate outcomes; select a run below for its exact time, duration and outcome."
+			>
+				{#each [0, 0.5, 1] as fraction (fraction)}
+					<line
+						x1={left}
+						x2={width - right}
+						y1={y(maxDur * fraction)}
+						y2={y(maxDur * fraction)}
+						stroke="currentColor"
+						class="text-border"
+						stroke-dasharray="4 4"
+					/>
+					<text
+						x={left - 6}
+						y={y(maxDur * fraction) + 4}
+						text-anchor="end"
+						font-size="10"
+						class="fill-muted-foreground">{formatDuration(maxDur * fraction)}</text
+					>
+				{/each}
+				<path d={linePath} fill="none" stroke="var(--color-primary)" stroke-width="2" />
+				{#each points as point, index (`${point.runId}:${index}`)}
+					<circle
+						cx={x(point)}
+						cy={y(point.durationMs)}
+						r={active === point ? 5 : 3}
+						fill={point.conclusion === 'success'
+							? 'var(--color-success)'
+							: ['failure', 'timed_out', 'action_required', 'startup_failure'].includes(
+										point.conclusion ?? ''
+								  )
+								? 'var(--color-destructive)'
+								: 'var(--color-muted-foreground)'}
+						><title
+							>Run #{point.runNumber}: {point.startedAt}, {formatDuration(point.durationMs)}, {point.conclusion ??
+								'pending'}</title
+						></circle
+					>
+				{/each}
+				<text x={left} y={height - 8} font-size="10" class="fill-muted-foreground"
+					>{new Date(points[0].startedAt).toLocaleString()}</text
 				>
-					{formatDuration(minDur + (maxDur - minDur) * pct)}
-				</text>
-			{/each}
-
-			<!-- Fill with gradient (opaque at line, transparent at axis) -->
-			<path
-				d="{linePath} L {x(completed.length - 1)} {padding.top + chartHeight} L {padding.left} {padding.top + chartHeight} Z"
-				fill="url(#duration-trend-fill)"
-			/>
-
-			<!-- Line -->
-			<path
-				d={linePath}
-				fill="none"
-				stroke="var(--color-primary)"
-				stroke-width="2"
-				stroke-linecap="round"
-				stroke-linejoin="round"
-			/>
-
-			<!-- Data points colored by conclusion -->
-			{#each completed as d, i (d.startedAt)}
-				<circle
-					cx={x(i)}
-					cy={y(d.durationMs)}
-					r="3"
-					fill={d.conclusion === 'success'
-						? 'var(--color-success)'
-						: d.conclusion === 'failure'
-							? 'var(--color-destructive)'
-							: 'var(--color-muted-foreground)'}
-				/>
-			{/each}
-		</svg>
-
-		<div class="flex items-center gap-4 text-xs text-muted-foreground">
-			<span class="flex items-center gap-1.5"><span class="size-2 rounded-full bg-green-500 inline-block"></span> Success</span>
-			<span class="flex items-center gap-1.5"><span class="size-2 rounded-full bg-red-500 inline-block"></span> Failure</span>
+				<text
+					x={width - right}
+					y={height - 8}
+					text-anchor="end"
+					font-size="10"
+					class="fill-muted-foreground"
+					>{new Date(points[points.length - 1].startedAt).toLocaleString()}</text
+				>
+			</svg>
 		</div>
+		<label class="text-muted-foreground block space-y-2 text-xs"
+			>Inspect plotted run (arrow keys or touch)
+			<input
+				type="range"
+				min="0"
+				max={points.length - 1}
+				step="1"
+				bind:value={selected}
+				class="accent-primary block min-h-8 w-full"
+				aria-valuetext={active
+					? `Run ${active.runNumber}: ${active.startedAt}, ${formatDuration(active.durationMs)}, ${active.conclusion ?? 'pending'}`
+					: ''}
+			/>
+		</label>
+		{#if active}<p class="text-foreground text-xs break-words" aria-live="polite">
+				Run #{active.runNumber} · {new Date(active.startedAt).toLocaleString()} · {formatDuration(
+					active.durationMs
+				)} · {active.conclusion ?? 'pending'} · {active.branch ?? 'No branch'}
+			</p>{/if}
+		<p class="text-muted-foreground text-xs">
+			Success: green · Failure (including timeout / action required / startup failure): red · Other
+			outcomes: muted. Exact outcomes are listed below.
+		</p>
+		<details bind:open={tableOpen} class="text-muted-foreground text-xs">
+			<summary class="cursor-pointer py-2"
+				>Run data ({data.length}{data.length < originalCount ? ' retained sample' : ''})</summary
+			>
+			{#if tableOpen}<div class="max-h-80 overflow-auto">
+					<table class="w-full text-left">
+						<caption class="sr-only">Available run durations and outcomes</caption><thead
+							><tr
+								><th class="p-2">Run</th><th class="p-2">Started</th><th class="p-2">Duration</th
+								><th class="p-2">Outcome</th><th class="p-2">Branch</th></tr
+							></thead
+						><tbody
+							>{#each data as point, index (`${point.runId}:${index}`)}<tr
+									><td class="p-2">#{point.runNumber}</td><td class="p-2 whitespace-nowrap"
+										>{new Date(point.startedAt).toLocaleString()}</td
+									><td class="p-2 whitespace-nowrap">{formatDuration(point.durationMs)}</td><td
+										class="p-2">{point.conclusion ?? 'pending'}</td
+									><td class="p-2 break-all">{point.branch ?? '—'}</td></tr
+								>{/each}</tbody
+						>
+					</table>
+				</div>{/if}
+		</details>
 	{/if}
 </div>

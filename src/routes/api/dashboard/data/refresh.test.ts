@@ -20,7 +20,10 @@ const mocks = vi.hoisted(() => ({
 			'renewSyncLock',
 			'appendWorkflowRuns',
 			'setAllTimeImportCheckpoint',
-			'clearAllTimeImportCheckpoint'
+			'clearAllTimeImportCheckpoint',
+			'publishWorkflowRunImport',
+			'getWorkflowIndexRevision',
+			'recoverAllTimeImport'
 		].map((name) => [name, vi.fn()])
 	),
 	build: vi.fn(),
@@ -76,10 +79,17 @@ beforeEach(() => {
 	mocks.token.mockResolvedValue('token');
 	mocks.plan.mockResolvedValue('unknown');
 	mocks.cache.getWorkflowRuns.mockResolvedValue([{ id: 1 }]);
+	mocks.cache.getWorkflowIndexRevision.mockResolvedValue('previous-revision');
+	mocks.cache.storeWorkflowRuns.mockResolvedValue('published-revision');
+	mocks.cache.publishWorkflowRunImport.mockResolvedValue('published-revision');
 	mocks.cache.getWorkflowSourceUpdatedAt.mockResolvedValue(sourceAt);
+	mocks.cache.recoverAllTimeImport.mockImplementation((...args) =>
+		mocks.cache.getAllTimeImportCheckpoint(...args)
+	);
 	mocks.cache.reconciliationDue.mockResolvedValue(false);
 	mocks.cache.acquireSyncLock.mockResolvedValue('lock');
 	mocks.cache.releaseSyncLock.mockResolvedValue(undefined);
+	mocks.cache.setDashboardRefreshFailed.mockResolvedValue(undefined);
 	mocks.cache.renewSyncLock.mockResolvedValue(true);
 	mocks.cache.getDashboardRefreshState.mockResolvedValue('idle');
 	mocks.incremental.mockResolvedValue([{ id: 2 }]);
@@ -220,7 +230,13 @@ describe('dashboard refresh lifecycle', () => {
 		expect(response.status).toBe(200);
 		expect(await response.json()).toEqual(dashboard);
 		await mocks.waitUntil.mock.calls[0][0];
-		expect(mocks.cache.setDashboardRefreshFailed).toHaveBeenCalledWith('u1', 'acme', 'app', 'all');
+		expect(mocks.cache.setDashboardRefreshFailed).toHaveBeenCalledWith(
+			'u1',
+			'acme',
+			'app',
+			'all',
+			'lock'
+		);
 		expect(mocks.cache.setDashboardSnapshot).not.toHaveBeenCalled();
 	});
 
@@ -286,6 +302,20 @@ describe('dashboard refresh lifecycle', () => {
 		}
 	});
 
+	it('settles detached refreshes even when failure-marker ownership has expired', async () => {
+		mocks.cache.getDashboardSnapshot.mockResolvedValue({
+			dashboardData: dashboard,
+			isStale: true,
+			fetchedAt: sourceAt,
+			sourceUpdatedAt: sourceAt
+		});
+		mocks.incremental.mockRejectedValue(new Error('GitHub unavailable'));
+		mocks.cache.setDashboardRefreshFailed.mockRejectedValue(new Error('Sync lock ownership lost'));
+		const response = await GET(event());
+		expect(await response.json()).toEqual(dashboard);
+		await expect(mocks.waitUntil.mock.calls[0][0]).resolves.toBeUndefined();
+	});
+
 	it('marks a failed background refresh without discarding stale data', async () => {
 		mocks.cache.getDashboardSnapshot.mockResolvedValue({
 			dashboardData: dashboard,
@@ -297,9 +327,44 @@ describe('dashboard refresh lifecycle', () => {
 		const response = await GET(event());
 		expect(await response.json()).toEqual(dashboard);
 		await mocks.waitUntil.mock.calls[0][0];
-		expect(mocks.cache.setDashboardRefreshFailed).toHaveBeenCalledWith('u1', 'acme', 'app', '30');
+		expect(mocks.cache.setDashboardRefreshFailed).toHaveBeenCalledWith(
+			'u1',
+			'acme',
+			'app',
+			'30',
+			'lock'
+		);
 		expect(mocks.cache.setWorkflowSourceUpdatedAt).not.toHaveBeenCalled();
 	});
+	it('restarts an import rather than publishing incomplete hydrated history', async () => {
+		mocks.cache.getDashboardSnapshot.mockResolvedValue(null);
+		mocks.cache.getAllTimeImportCheckpoint.mockResolvedValue({
+			nextPage: 1,
+			expectedRuns: 2,
+			importedRuns: 2,
+			startedAt: sourceAt,
+			passes: 0
+		});
+		mocks.chunk.mockResolvedValue({
+			runs: [{ id: 1 }, { id: 2 }],
+			nextPage: null,
+			expectedRuns: 2
+		});
+		mocks.cache.appendWorkflowRuns.mockResolvedValue(2);
+		mocks.cache.getWorkflowRuns.mockResolvedValue([{ id: 1 }]);
+		const response = await GET(event('days=all'));
+		expect(response.status).toBe(202);
+		expect(mocks.cache.recoverAllTimeImport).toHaveBeenCalledWith(
+			'u1',
+			'acme',
+			'app',
+			'lock',
+			true
+		);
+		expect(mocks.cache.setDashboardSnapshot).not.toHaveBeenCalled();
+		expect(mocks.cache.setWorkflowSourceUpdatedAt).not.toHaveBeenCalled();
+	});
+
 	it('does not publish partial all-time imports as complete history', async () => {
 		mocks.cache.getDashboardSnapshot.mockResolvedValue(null);
 		mocks.cache.getAllTimeImportCheckpoint.mockResolvedValue({

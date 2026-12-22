@@ -17,27 +17,22 @@ import {
 	releaseSyncLock,
 	setWorkflowDetailSnapshot,
 	storeSingleWorkflowRuns,
+	getWorkflowIndexRevision,
 	type ActionsLookback
 } from '$lib/server/workflow-runs-cache';
 import type { PageServerLoad } from './$types';
-import type { AverageDurationWindow } from '$lib/types/metrics';
+import type { AverageDurationWindow, WorkflowDetailData } from '$lib/types/metrics';
 import { calculateActionsCostEstimate } from '$lib/actions-cost';
 import { getGitHubOwnerPlan } from '$lib/server/github-billing-context';
+import { sampleDurationTrend } from '$lib/components/dashboard/chart-data';
 
-const MAX_TREND_POINTS = 500;
-const compactDetailData = (detailData: Awaited<ReturnType<typeof buildWorkflowDetailData>>) => {
-	const stride = Math.max(1, Math.ceil(detailData.durationTrend.length / MAX_TREND_POINTS));
-	return {
-		...detailData,
-		durationTrend:
-			stride === 1
-				? detailData.durationTrend
-				: detailData.durationTrend.filter(
-						(_, index) => index % stride === 0 || index === detailData.durationTrend.length - 1
-					),
-		recentRuns: []
-	};
-};
+const compactDetailData = (detailData: WorkflowDetailData) => ({
+	...detailData,
+	durationTrendOriginalCount:
+		detailData.durationTrendOriginalCount ?? detailData.durationTrend.length,
+	durationTrend: sampleDurationTrend(detailData.durationTrend),
+	recentRuns: []
+});
 
 export const load: PageServerLoad = async ({ locals, url, params }) => {
 	const { user } = await locals.safeGetSession();
@@ -109,7 +104,7 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 			averageDurationWindow,
 			freshnessMs
 		);
-		const response = (detailData: Awaited<ReturnType<typeof buildWorkflowDetailData>>) => ({
+		const response = (detailData: WorkflowDetailData) => ({
 			detailData: compactDetailData(detailData),
 			owner: ownerParam,
 			repo: repoParam,
@@ -133,8 +128,15 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 		}
 		if (snapshot && !snapshot.isStale) return response(snapshot.data);
 
-		const buildAndCache = async () => {
+		const buildAndCache = async (token: string) => {
 			const sourceUpdatedAt = new Date().toISOString();
+			const expectedRevision = await getWorkflowIndexRevision(
+				user.id,
+				ownerParam,
+				repoParam,
+				actionsLookback,
+				workflowId
+			);
 			const plan = await getGitHubOwnerPlan(octokit, ownerParam);
 			const cachedRuns = await getWorkflowRuns(
 				user.id,
@@ -183,13 +185,15 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 				if (snapshot) return compactDetailData(snapshot.data);
 				throw error(503, 'Workflow cache is refreshing. Please retry.');
 			}
-			await storeSingleWorkflowRuns(
+			const revision = await storeSingleWorkflowRuns(
 				user.id,
 				ownerParam,
 				repoParam,
 				actionsLookback,
 				workflowId,
-				fetchedRuns
+				fetchedRuns,
+				token,
+				expectedRevision
 			);
 			const compactDetail = compactDetailData(detailData);
 			await setWorkflowDetailSnapshot(
@@ -200,7 +204,9 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 				workflowId,
 				averageDurationWindow,
 				compactDetail,
-				sourceUpdatedAt
+				sourceUpdatedAt,
+				token,
+				revision
 			);
 			return compactDetail;
 		};
@@ -214,7 +220,7 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 				scope
 			).catch(() => null);
 			if (token) {
-				const refresh = buildAndCache()
+				const refresh = buildAndCache(token)
 					.catch((cause) => console.warn('[workflow-detail] Background refresh failed', cause))
 					.finally(() =>
 						releaseSyncLock(user.id, ownerParam, repoParam, actionsLookback, token, scope).catch(
@@ -231,7 +237,7 @@ export const load: PageServerLoad = async ({ locals, url, params }) => {
 		if (!token) throw error(503, 'Workflow cache is refreshing. Please retry.');
 		let detailData;
 		try {
-			detailData = await buildAndCache();
+			detailData = await buildAndCache(token);
 		} finally {
 			await releaseSyncLock(user.id, ownerParam, repoParam, actionsLookback, token, scope).catch(
 				() => {}

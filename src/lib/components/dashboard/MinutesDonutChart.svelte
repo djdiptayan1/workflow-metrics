@@ -2,6 +2,7 @@
 	import type { WorkflowMinutesShare, JobMinutesShare, RunnerType } from '$lib/types/metrics';
 	import { buildMinutesSegmentKey } from './segment-keys';
 	import { formatMinutes } from '$lib/utils';
+	import { sharePercentages } from './chart-data';
 
 	type Segment = {
 		key: string;
@@ -67,6 +68,7 @@
 		}))
 	);
 
+	const percentages = $derived(sharePercentages(segments.map((segment) => segment.minutes)));
 	// Count how many workflow segments have confirmed runner detection
 	const detectedCount = $derived(segments.filter((s) => s.runnerDetected === true).length);
 	const workflowSegmentCount = $derived(
@@ -173,7 +175,7 @@
 				name: seg.name,
 				minutes: seg.minutes,
 				billableMinutes: seg.billableMinutes,
-				percentage: seg.percentage,
+				percentage: percentages[i],
 				color: COLORS[i % COLORS.length],
 				dashArray: `${Math.max(arcLength, 0)} ${CIRCUMFERENCE}`,
 				dashOffset: offset,
@@ -222,7 +224,7 @@
 			No data available
 		</div>
 	{:else}
-		<div class="flex items-start gap-6">
+		<div class="flex flex-col items-center gap-6 sm:flex-row sm:items-start">
 			<!-- SVG donut -->
 			<div class="relative flex-shrink-0" style="width: 160px; height: 160px;">
 				<!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -231,7 +233,7 @@
 					width="160"
 					height="160"
 					role="img"
-					aria-label={title}
+					aria-label={`${title}: ${formatMinutes(totalMinutes)} ${totalLabel}. All ${donutSegments.length} contributors and their shares are listed below.`}
 					onmousemove={onSegmentMove}
 					onmouseleave={onSegmentLeave}
 				>
@@ -305,16 +307,21 @@
 			</div>
 
 			<!-- Legend -->
-			<div class="min-w-0 flex-1 space-y-2.5 py-1">
-				{#each donutSegments.slice(0, 8) as seg (seg.key)}
-					<div class="flex min-w-0 items-start gap-2 text-xs">
+			<div class="w-full min-w-0 flex-1 space-y-2.5 py-1">
+				{#each donutSegments as seg, i (seg.key)}
+					<button
+						type="button"
+						class="focus-visible:ring-ring flex min-h-11 w-full min-w-0 items-start gap-2 rounded p-1 text-left text-xs focus-visible:ring-2"
+						aria-pressed={hoveredIndex === i}
+						onclick={() => (hoveredIndex = hoveredIndex === i ? null : i)}
+					>
 						<span
 							class="mt-0.5 size-2.5 flex-shrink-0 rounded-full"
 							style="background-color: {seg.color};"
 						></span>
 						<div class="min-w-0 flex-1">
-							<div class="flex min-w-0 items-center gap-1.5">
-								<p class="text-foreground truncate leading-tight font-medium" title={seg.name}>
+							<div class="flex min-w-0 flex-wrap items-center gap-1.5">
+								<p class="text-foreground min-w-0 leading-tight font-medium break-all">
 									{seg.name}
 								</p>
 								{#if seg.runnerType !== undefined}
@@ -335,14 +342,37 @@
 						<span class="text-muted-foreground flex-shrink-0 text-[10px] tabular-nums">
 							{seg.percentage}%
 						</span>
-					</div>
+					</button>
 				{/each}
-				{#if donutSegments.length > 8}
-					<p class="text-muted-foreground pl-4 text-xs">+{donutSegments.length - 8} more</p>
-				{/if}
 			</div>
 		</div>
 
+		{#if activeSegment}<p class="text-foreground text-xs break-words" aria-live="polite">
+				{activeSegment.name} · {formatMinutes(activeSegment.minutes)} raw · {activeSegment.percentage}%
+				of listed raw minutes
+			</p>{/if}
+		<details class="text-muted-foreground text-xs">
+			<summary class="cursor-pointer py-2"
+				>Contributor data · shares of listed raw minutes (100%)</summary
+			>
+			<div class="max-h-80 overflow-auto">
+				<table class="w-full text-left">
+					<caption class="sr-only">All contributors and their raw minutes</caption><thead
+						><tr
+							><th class="p-2">Contributor</th><th class="p-2">Raw minutes</th><th class="p-2"
+								>Share</th
+							></tr
+						></thead
+					><tbody
+						>{#each donutSegments as seg (seg.key)}<tr
+								><td class="p-2 break-all">{seg.name}</td><td class="p-2 whitespace-nowrap"
+									>{formatMinutes(seg.minutes)}</td
+								><td class="p-2">{seg.percentage}%</td></tr
+							>{/each}</tbody
+					>
+				</table>
+			</div>
+		</details>
 		<!-- Runner detection note -->
 		<p class="text-muted-foreground border-border border-t pt-3 text-xs">
 			{#if workflowSegmentCount > 0}

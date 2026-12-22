@@ -6,8 +6,6 @@
 	import JobBreakdownChart from '$lib/components/dashboard/JobBreakdownChart.svelte';
 	import MinutesDonutChart from '$lib/components/dashboard/MinutesDonutChart.svelte';
 	import MinutesTrendChart from '$lib/components/dashboard/MinutesTrendChart.svelte';
-	import OptimizePanel from '$lib/components/dashboard/OptimizePanel.svelte';
-	import WorkflowJobGraph from '$lib/components/dashboard/WorkflowJobGraph.svelte';
 	import ActionsCostDialog from '$lib/components/dashboard/ActionsCostDialog.svelte';
 	import {
 		formatDuration,
@@ -36,6 +34,29 @@
 	let showOptimize = $state(false);
 	let showWorkflowFile = $state(false);
 	let showCostDialog = $state(false);
+	let showGraph = $state(false);
+	let optimizeImport = $state<Promise<
+		typeof import('$lib/components/dashboard/OptimizePanel.svelte')
+	> | null>(null);
+	let graphImport = $state<Promise<
+		typeof import('$lib/components/dashboard/WorkflowJobGraph.svelte')
+	> | null>(null);
+	const executedRuns = $derived(
+		metrics.metricPopulation?.executedRuns ?? metrics.successCount + metrics.failureCount
+	);
+	const hasDurationSamples = $derived(metrics.metricPopulation?.durationSamples !== 0);
+	let workflowContext = '';
+
+	$effect(() => {
+		const context = JSON.stringify([owner, repo, detailData.workflowId, actionsLookback]);
+		if (context !== workflowContext) {
+			workflowContext = context;
+			showOptimize = false;
+			showWorkflowFile = false;
+			showCostDialog = false;
+			showGraph = false;
+		}
+	});
 	const buildMinutesIcon =
 		'<svg class="size-4 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
 	const skipRateIcon =
@@ -54,25 +75,31 @@
 
 <div class="space-y-6">
 	<!-- Header -->
-	<div class="flex items-center justify-between">
-		<div class="space-y-1">
+	<div class="flex flex-col items-stretch justify-between gap-4 sm:flex-row sm:items-start">
+		<div class="min-w-0 space-y-1">
 			<h1 class="text-foreground text-xl font-semibold">{detailData.workflowName}</h1>
-			<p class="text-muted-foreground font-mono text-xs">{detailData.workflowPath}</p>
+			<p class="text-muted-foreground font-mono text-xs break-all">{detailData.workflowPath}</p>
 			<p class="text-muted-foreground text-xs">
 				{lookbackLabel}:
 				<span class="text-foreground font-medium">{metrics.totalRuns.toLocaleString()}</span>
 				triggered ·
-				<span class="text-foreground font-medium"
-					>{(metrics.successCount + metrics.failureCount).toLocaleString()}</span
-				>
+				<span class="text-foreground font-medium">{executedRuns.toLocaleString()}</span>
 				executed ·
 				<span class="text-foreground font-medium">{metrics.skippedCount.toLocaleString()}</span> skipped
+				or neutral
 			</p>
 		</div>
 		{#if hasAiKey}
 			<button
-				onclick={() => (showOptimize = !showOptimize)}
-				class="bg-primary text-primary-foreground hover:bg-primary/90 flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors"
+				type="button"
+				onclick={() => {
+					showOptimize = !showOptimize;
+					if (showOptimize)
+						optimizeImport = import('$lib/components/dashboard/OptimizePanel.svelte');
+				}}
+				aria-expanded={showOptimize}
+				aria-controls="workflow-optimization"
+				class="bg-primary text-primary-foreground hover:bg-primary/90 flex shrink-0 items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors"
 			>
 				<i class="fa-solid fa-wand-magic-sparkles size-4 shrink-0" aria-hidden="true"></i>
 				Optimize with AI
@@ -80,7 +107,7 @@
 		{:else}
 			<a
 				href="/settings"
-				class="border-border text-muted-foreground hover:text-foreground hover:border-foreground/30 flex items-center gap-2 rounded-lg border px-4 py-2 text-sm transition-colors"
+				class="border-border text-muted-foreground hover:text-foreground hover:border-foreground/30 flex shrink-0 items-center justify-center gap-2 rounded-lg border px-4 py-2 text-sm transition-colors"
 				title="Add an OpenAI or Gemini API key in settings to enable AI optimization"
 			>
 				<i class="fa-solid fa-wand-magic-sparkles size-4 shrink-0" aria-hidden="true"></i>
@@ -113,7 +140,7 @@
 							· {detailData.latestFailure.stepName}{/if}
 					</p>
 				</div>
-				<div class="flex shrink-0 items-center gap-2">
+				<div class="flex flex-wrap items-center gap-2">
 					<a
 						href={`/dashboard/workflow/${detailData.workflowId}/run/${detailData.latestFailure.runId}?owner=${encodeURIComponent(owner)}&repo=${encodeURIComponent(repo)}`}
 						class="bg-destructive hover:bg-destructive/90 rounded-md px-3 py-2 text-sm font-medium text-white"
@@ -140,6 +167,7 @@
 				class="flex w-full items-center justify-between px-5 py-4 text-left"
 				onclick={() => (showWorkflowFile = !showWorkflowFile)}
 				aria-expanded={showWorkflowFile}
+				aria-controls="workflow-file-preview"
 			>
 				<span
 					><span class="text-foreground block text-sm font-semibold">Workflow file</span><span
@@ -150,54 +178,70 @@
 				>
 			</button>
 			{#if showWorkflowFile}
-				<pre
-					class="border-border bg-muted/30 text-foreground max-h-96 overflow-auto border-t p-4 text-xs leading-5"><code
-						>{detailData.workflowContent}</code
-					></pre>
+				<textarea
+					id="workflow-file-preview"
+					aria-label="Workflow file source"
+					readonly
+					value={detailData.workflowContent}
+					class="border-border bg-muted/30 text-foreground h-72 w-full resize-y border-t p-4 font-mono text-xs leading-5"
+				></textarea>
 			{/if}
 		</section>
 	{/if}
 
 	<!-- AI Optimization Panel -->
-	{#if showOptimize && hasAiKey}
-		<OptimizePanel
-			workflowId={detailData.workflowId}
-			workflowName={detailData.workflowName}
-			workflowPath={detailData.workflowPath}
-			{metrics}
-			{owner}
-			{repo}
-			{aiModelLabel}
-			onclose={() => (showOptimize = false)}
-		/>
+	{#if showOptimize && hasAiKey && optimizeImport}
+		<section id="workflow-optimization" aria-label="AI optimization">
+			{#await optimizeImport}
+				<p class="text-muted-foreground text-sm" role="status">Loading optimization tools…</p>
+			{:then { default: OptimizePanel }}
+				<OptimizePanel
+					workflowId={detailData.workflowId}
+					workflowName={detailData.workflowName}
+					workflowPath={detailData.workflowPath}
+					{metrics}
+					{owner}
+					{repo}
+					{aiModelLabel}
+					onclose={() => (showOptimize = false)}
+				/>
+			{:catch}
+				<p class="text-destructive text-sm" role="alert">Could not load optimization tools.</p>
+				<button
+					type="button"
+					class="text-primary text-sm underline"
+					onclick={() =>
+						(optimizeImport = import('$lib/components/dashboard/OptimizePanel.svelte'))}
+					>Retry loading optimization tools</button
+				>
+			{/await}
+		</section>
 	{/if}
 
 	<!-- Metric cards -->
 	<div class="flex flex-wrap gap-4">
 		<MetricCard
-			class="min-w-[140px] flex-1 {metrics.totalRuns === 0
+			class="min-w-[140px] flex-1 {executedRuns === 0
 				? ''
 				: successRateBorderColor(metrics.successRate)}"
 			title="Success Rate"
-			value={metrics.totalRuns === 0 ? 'N/A' : `${metrics.successRate.toFixed(1)}%`}
-			subtitle={metrics.successCount + metrics.failureCount > 0
-				? `${metrics.successCount} of ${metrics.successCount + metrics.failureCount} runs that executed`
-				: metrics.totalRuns === 0
-					? 'no workflow runs found'
-					: `${metrics.successCount} of ${metrics.totalRuns} runs`}
-			valueClass={metrics.totalRuns === 0
+			value={executedRuns === 0 ? 'N/A' : `${metrics.successRate.toFixed(1)}%`}
+			subtitle={executedRuns > 0
+				? `${metrics.successCount} of ${executedRuns} runs that executed`
+				: 'no executed workflow runs'}
+			valueClass={executedRuns === 0
 				? 'text-muted-foreground'
 				: successRateColor(metrics.successRate)}
-			help="Percentage of runs that actually executed (success or failure). Skipped and cancelled runs are excluded."
+			help="Percentage of executed runs that succeeded. Skipped, neutral, and cancelled runs are excluded."
 		/>
 		<MetricCard
 			class="min-w-[140px] flex-1"
 			title="Avg Duration"
-			value={formatDuration(metrics.avgDurationMs)}
-			subtitle="P50: {formatDuration(metrics.p50DurationMs)} · P95: {formatDuration(
-				metrics.p95DurationMs
-			)}"
-			help="Average duration uses {averageDurationDescription}. P50 and P95 use {lookbackDescription}."
+			value={hasDurationSamples ? formatDuration(metrics.avgDurationMs) : 'N/A'}
+			subtitle={metrics.metricPopulation?.percentileSamples === 0
+				? 'no valid completed-run timing samples'
+				: `P50: ${formatDuration(metrics.p50DurationMs)} · P95: ${formatDuration(metrics.p95DurationMs)}`}
+			help="Elapsed workflow-run time, not summed job execution time. Average duration uses {averageDurationDescription}. P50 and P95 use {lookbackDescription}."
 		/>
 		<MetricCard
 			class="min-w-[140px] flex-1"
@@ -206,23 +250,29 @@
 			subtitle={lookbackDescription}
 		/>
 		<MetricCard
-			class="min-w-[140px] flex-1 {failureRateBorderColor(metrics.failureRate)}"
+			class="min-w-[140px] flex-1 {executedRuns === 0
+				? ''
+				: failureRateBorderColor(metrics.failureRate)}"
 			title="Failures"
 			value={metrics.failureCount.toLocaleString()}
-			subtitle={metrics.skippedCount > 0
-				? `${metrics.failureRate.toFixed(1)}% failure rate · ${metrics.skippedCount.toLocaleString()} skipped`
-				: `${metrics.failureRate.toFixed(1)}% failure rate`}
-			valueClass={failureRateColor(metrics.failureRate)}
+			subtitle={executedRuns === 0
+				? 'failure rate unavailable: no executed runs'
+				: metrics.skippedCount > 0
+					? `${metrics.failureRate.toFixed(1)}% failure rate · ${metrics.skippedCount.toLocaleString()} skipped`
+					: `${metrics.failureRate.toFixed(1)}% failure rate`}
+			valueClass={executedRuns === 0
+				? 'text-muted-foreground'
+				: failureRateColor(metrics.failureRate)}
 			help="Runs that ended in failure. Skipped runs (e.g. condition not met) are not counted as failures."
 		/>
 		<MetricCard
 			class="min-w-[140px] flex-1"
-			title="Build Minutes"
+			title="Run Minutes (proxy)"
 			value={formatMinutes(detailData.totalMinutes30d)}
 			subtitle={detailData.actionsCostEstimate
 				? `$${detailData.actionsCostEstimate.grossCostUsd.toFixed(2)} sampled estimate`
 				: 'Cost estimate unavailable'}
-			help={`Raw minutes consumed across ${lookbackDescription}. Open the cost estimate for sampled job-level runner pricing and coverage limitations.`}
+			help={`Elapsed workflow-run minutes across ${lookbackDescription}, a proxy rather than summed runner usage or GitHub billing. The cost estimate separately projects sampled job-level runner pricing.`}
 			icon={buildMinutesIcon}
 			actionLabel={detailData.actionsCostEstimate ? 'View cost' : undefined}
 			onAction={() => (showCostDialog = true)}
@@ -230,20 +280,59 @@
 		<MetricCard
 			class="min-w-[140px] flex-1"
 			title="Skip Rate"
-			value={`${metrics.skipRate.toFixed(1)}%`}
-			subtitle={`${metrics.skippedCount.toLocaleString()} skipped`}
-			help="Percentage of triggered runs that were skipped (e.g. condition not met). High skip rate can mean useful conditional logic or overly broad triggers."
+			value={metrics.metricPopulation?.completedRuns === 0
+				? 'N/A'
+				: `${metrics.skipRate.toFixed(1)}%`}
+			subtitle={`${metrics.skippedCount.toLocaleString()} skipped or neutral`}
+			help="Skipped or neutral conclusions among completed runs. Queued and running workflows are excluded from this denominator."
 			icon={skipRateIcon}
 		/>
 	</div>
 
 	<!-- Workflow Structure - Full Width -->
 	{#if detailData.jobGraphNodes.length > 0}
-		<WorkflowJobGraph nodes={detailData.jobGraphNodes} edges={detailData.jobGraphEdges} />
+		<section class="border-border bg-card rounded-xl border p-4">
+			<button
+				type="button"
+				class="text-foreground flex w-full items-center justify-between gap-3 text-left text-sm font-semibold"
+				aria-expanded={showGraph}
+				aria-controls="workflow-structure"
+				onclick={() => {
+					showGraph = !showGraph;
+					if (showGraph) graphImport = import('$lib/components/dashboard/WorkflowJobGraph.svelte');
+				}}
+			>
+				<span>Workflow Structure</span>
+				<span class="text-primary">{showGraph ? 'Hide' : 'Show diagram'}</span>
+			</button>
+			{#if showGraph && graphImport}
+				<div id="workflow-structure" class="mt-4">
+					{#await graphImport}
+						<p class="text-muted-foreground text-sm" role="status">Loading workflow diagram…</p>
+					{:then { default: WorkflowJobGraph }}
+						<WorkflowJobGraph nodes={detailData.jobGraphNodes} edges={detailData.jobGraphEdges} />
+					{:catch}
+						<p class="text-destructive text-sm" role="alert">
+							Could not load the workflow diagram.
+						</p>
+						<button
+							type="button"
+							class="text-primary text-sm underline"
+							onclick={() =>
+								(graphImport = import('$lib/components/dashboard/WorkflowJobGraph.svelte'))}
+							>Retry loading workflow diagram</button
+						>
+					{/await}
+				</div>
+			{/if}
+		</section>
 	{/if}
 
 	<!-- Duration Trend - Full Width -->
-	<DurationTrendChart data={detailData.durationTrend} />
+	<DurationTrendChart
+		data={detailData.durationTrend}
+		originalCount={detailData.durationTrendOriginalCount ?? detailData.durationTrend.length}
+	/>
 
 	<!-- Job Breakdown + Cost Efficiency - Half Width Pair -->
 	{#if detailData.totalMinutes30d > 0}
@@ -255,25 +344,25 @@
 				<div>
 					<h2 class="text-foreground text-sm font-semibold">Cost Efficiency</h2>
 					<p class="text-muted-foreground mt-0.5 text-xs">
-						Where build time is going across {lookbackDescription}
+						Elapsed run-time proxy across {lookbackDescription}, not job-level billing
 					</p>
 				</div>
 				<div class="space-y-3">
 					<div class="flex items-center justify-between text-sm">
-						<span class="text-muted-foreground">Total raw minutes</span>
+						<span class="text-muted-foreground">Total elapsed run minutes</span>
 						<div class="text-right">
 							<span class="text-foreground font-semibold tabular-nums"
 								>{formatMinutes(detailData.totalMinutes30d)}</span
 							>
 							{#if detailData.billableMinutes30d !== detailData.totalMinutes30d}
 								<p class="text-muted-foreground text-xs tabular-nums">
-									{formatMinutes(detailData.billableMinutes30d)} billable
+									{formatMinutes(detailData.billableMinutes30d)} estimated weighted minutes
 								</p>
 							{/if}
 						</div>
 					</div>
 					<div class="flex items-center justify-between text-sm">
-						<span class="text-muted-foreground">Wasted on failures</span>
+						<span class="text-muted-foreground">Failed or cancelled run minutes</span>
 						<span
 							class="font-semibold tabular-nums {detailData.wastedMinutes > 0
 								? 'text-destructive'
@@ -288,7 +377,7 @@
 						</span>
 					</div>
 					<div class="flex items-center justify-between text-sm">
-						<span class="text-muted-foreground">Successful runs</span>
+						<span class="text-muted-foreground">Other completed run minutes</span>
 						<span class="text-success font-semibold tabular-nums">
 							{formatMinutes(detailData.totalMinutes30d - detailData.wastedMinutes)}
 							{#if detailData.totalMinutes30d > 0}
@@ -301,10 +390,10 @@
 					</div>
 					{#if minutesSavedBySkips > 0}
 						<div class="flex items-center justify-between text-sm">
-							<span class="text-muted-foreground">Avoided by skips (est.)</span>
+							<span class="text-muted-foreground">Hypothetical skipped time (est.)</span>
 							<span
 								class="text-muted-foreground font-semibold tabular-nums"
-								title="Median run duration × skipped count"
+								title="Median elapsed run duration × skipped or neutral count; hypothetical, not measured savings"
 							>
 								{formatMinutes(minutesSavedBySkips)}
 							</span>
@@ -322,8 +411,8 @@
 						</div>
 						<p class="text-muted-foreground mt-1.5 text-xs">
 							{detailData.wastedMinutes === 0
-								? 'No minutes wasted on failures — excellent!'
-								: 'Reducing failure rate would save these minutes.'}
+								? 'No elapsed minutes attributed to failed or cancelled runs.'
+								: 'Failed and cancelled run time is a proxy for optimization opportunities, not guaranteed savings.'}
 						</p>
 					</div>
 				</div>
@@ -335,14 +424,14 @@
 			<MinutesDonutChart
 				data={detailData.minutesByJob}
 				title="Minutes by Job"
-				subtitle="Based on last 5 completed runs"
+				subtitle={`Based on ${detailData.jobMinutesSampleRunCount} sampled completed runs`}
 				totalMinutes={detailData.minutesByJob.reduce((s, j) => s + j.minutes, 0)}
 				totalLabel="sampled"
 			/>
 			<MinutesTrendChart
 				data={detailData.minutesTrend}
-				title="Daily Build Minutes"
-				subtitle="Raw minutes consumed per day for this workflow"
+				title="Daily Run Minutes (proxy)"
+				subtitle="Elapsed workflow-run minutes per day (runner-usage proxy)"
 			/>
 		</div>
 
@@ -355,8 +444,8 @@
 				<div>
 					<h2 class="text-foreground text-sm font-semibold">Step Breakdown</h2>
 					<p class="text-muted-foreground mt-0.5 text-xs">
-						Slowest job: <span class="font-mono">{detailData.slowestJobName}</span> · based on last 5
-						runs
+						Slowest job: <span class="font-mono">{detailData.slowestJobName}</span> · recent sampled job
+						timings
 					</p>
 				</div>
 				<div class="space-y-3">

@@ -28,6 +28,9 @@ import {
 	setAllTimeImportCheckpoint,
 	setDashboardSnapshot,
 	storeWorkflowRuns,
+	publishWorkflowRunImport,
+	getWorkflowIndexRevision,
+	recoverAllTimeImport,
 	type ActionsLookback
 } from '$lib/server/workflow-runs-cache';
 import type { GitHubWorkflowRun } from '$lib/types/github';
@@ -79,6 +82,7 @@ async function syncDashboard(
 	const { userId, owner, repo, lookback, averageDurationWindow, days, doraWorkflowIds, octokit } =
 		context;
 	const sourceUpdatedAt = new Date().toISOString();
+	const expectedRevision = await getWorkflowIndexRevision(userId, owner, repo, lookback);
 	const cachedRuns = await getWorkflowRuns(userId, owner, repo, lookback);
 	const due = reconcile && (await reconciliationDue(userId, owner, repo, lookback));
 	let runs: GitHubWorkflowRun[] | undefined;
@@ -124,7 +128,15 @@ async function syncDashboard(
 		throw new Error('Refresh lock ownership lost');
 	}
 	signal?.throwIfAborted();
-	await storeWorkflowRuns(userId, owner, repo, lookback, fetchedRuns);
+	const revision = await storeWorkflowRuns(
+		userId,
+		owner,
+		repo,
+		lookback,
+		fetchedRuns,
+		token,
+		expectedRevision
+	);
 	signal?.throwIfAborted();
 	if (token && !(await renewSyncLock(userId, owner, repo, lookback, token))) {
 		throw new Error('Refresh lock ownership lost');
@@ -138,10 +150,22 @@ async function syncDashboard(
 		averageDurationWindow,
 		data,
 		doraWorkflowIds,
-		sourceUpdatedAt
+		sourceUpdatedAt,
+		token,
+		revision
 	);
-	await setWorkflowSourceUpdatedAt(userId, owner, repo, lookback, sourceUpdatedAt);
-	if (sync === 'cold' || sync === 'reconcile') await markReconciled(userId, owner, repo, lookback);
+	await setWorkflowSourceUpdatedAt(
+		userId,
+		owner,
+		repo,
+		lookback,
+		sourceUpdatedAt,
+		'repo',
+		token,
+		revision
+	);
+	if (sync === 'cold' || sync === 'reconcile')
+		await markReconciled(userId, owner, repo, lookback, token, revision);
 	return { data, sync };
 }
 
@@ -163,7 +187,7 @@ async function syncAllTimeChunk(
 		throw new Error('Import lock ownership lost');
 	}
 	signal?.throwIfAborted();
-	let checkpoint = await getAllTimeImportCheckpoint(context.userId, context.owner, context.repo);
+	let checkpoint = await recoverAllTimeImport(context.userId, context.owner, context.repo, token);
 	if (!checkpoint) {
 		checkpoint = {
 			nextPage: 1,
@@ -172,8 +196,14 @@ async function syncAllTimeChunk(
 			startedAt: new Date().toISOString(),
 			passes: 0
 		};
-		await setAllTimeImportCheckpoint(context.userId, context.owner, context.repo, checkpoint);
-		await clearWorkflowRunIndexes(context.userId, context.owner, context.repo, 'all');
+		await setAllTimeImportCheckpoint(
+			context.userId,
+			context.owner,
+			context.repo,
+			checkpoint,
+			token
+		);
+		await clearWorkflowRunIndexes(context.userId, context.owner, context.repo, 'all', token, true);
 	}
 
 	signal?.throwIfAborted();
@@ -202,16 +232,24 @@ async function syncAllTimeChunk(
 		context.owner,
 		context.repo,
 		'all',
-		chunk.runs
+		chunk.runs,
+		token,
+		true
 	);
 
 	if (chunk.nextPage !== null) {
-		await setAllTimeImportCheckpoint(context.userId, context.owner, context.repo, {
-			...checkpoint,
-			nextPage: Math.max(1, chunk.nextPage - ALL_TIME_PAGE_OVERLAP),
-			expectedRuns: chunk.expectedRuns,
-			importedRuns
-		});
+		await setAllTimeImportCheckpoint(
+			context.userId,
+			context.owner,
+			context.repo,
+			{
+				...checkpoint,
+				nextPage: Math.max(1, chunk.nextPage - ALL_TIME_PAGE_OVERLAP),
+				expectedRuns: chunk.expectedRuns,
+				importedRuns
+			},
+			token
+		);
 		console.info('[workflow-run-import-chunk]', {
 			repository: `${context.owner}/${context.repo}`,
 			startPage: checkpoint.nextPage,
@@ -244,20 +282,35 @@ async function syncAllTimeChunk(
 		context.owner,
 		context.repo,
 		'all',
-		newest.runs
+		newest.runs,
+		token,
+		true
 	);
 	if (importedRuns !== newest.expectedRuns) {
 		if (importedRuns > newest.expectedRuns) {
-			await clearWorkflowRunIndexes(context.userId, context.owner, context.repo, 'all');
+			await clearWorkflowRunIndexes(
+				context.userId,
+				context.owner,
+				context.repo,
+				'all',
+				token,
+				true
+			);
 			importedRuns = 0;
 		}
-		await setAllTimeImportCheckpoint(context.userId, context.owner, context.repo, {
-			...checkpoint,
-			nextPage: 1,
-			expectedRuns: newest.expectedRuns,
-			importedRuns,
-			passes: checkpoint.passes + 1
-		});
+		await setAllTimeImportCheckpoint(
+			context.userId,
+			context.owner,
+			context.repo,
+			{
+				...checkpoint,
+				nextPage: 1,
+				expectedRuns: newest.expectedRuns,
+				importedRuns,
+				passes: checkpoint.passes + 1
+			},
+			token
+		);
 		console.warn('[workflow-run-import-validation]', {
 			repository: `${context.owner}/${context.repo}`,
 			importedRuns,
@@ -267,7 +320,17 @@ async function syncAllTimeChunk(
 		return { complete: false, importedRuns, expectedRuns: newest.expectedRuns };
 	}
 
+	const revision = await publishWorkflowRunImport(
+		context.userId,
+		context.owner,
+		context.repo,
+		token
+	);
 	const runs = await getWorkflowRuns(context.userId, context.owner, context.repo, 'all');
+	if (runs.length !== newest.expectedRuns) {
+		await recoverAllTimeImport(context.userId, context.owner, context.repo, token, true);
+		return { complete: false, importedRuns: 0, expectedRuns: newest.expectedRuns };
+	}
 	callbacks.onComputeStart?.();
 	const data = await buildDashboardData(context.octokit, context.owner, context.repo, {
 		days: null,
@@ -296,17 +359,22 @@ async function syncAllTimeChunk(
 		context.averageDurationWindow,
 		data,
 		context.doraWorkflowIds,
-		checkpoint.startedAt
+		checkpoint.startedAt,
+		token,
+		revision
 	);
 	await setWorkflowSourceUpdatedAt(
 		context.userId,
 		context.owner,
 		context.repo,
 		'all',
-		checkpoint.startedAt
+		checkpoint.startedAt,
+		'repo',
+		token,
+		revision
 	);
-	await markReconciled(context.userId, context.owner, context.repo, 'all');
-	await clearAllTimeImportCheckpoint(context.userId, context.owner, context.repo);
+	await markReconciled(context.userId, context.owner, context.repo, 'all', token, revision);
+	await clearAllTimeImportCheckpoint(context.userId, context.owner, context.repo, token);
 	console.info('[workflow-run-import-complete]', {
 		repository: `${context.owner}/${context.repo}`,
 		importedRuns,
@@ -452,7 +520,9 @@ export const GET: RequestHandler = async ({ url, locals, request }) => {
 		})()
 			.catch(async (cause) => {
 				console.warn('[api/dashboard/data] Background refresh failed', cause);
-				await setDashboardRefreshFailed(user.id, owner, repo, lookback);
+				await setDashboardRefreshFailed(user.id, owner, repo, lookback, token).catch((failure) => {
+					console.warn('[api/dashboard/data] Could not record refresh failure', failure);
+				});
 			})
 			.finally(() => releaseSyncLock(user.id, owner, repo, lookback, token).catch(() => {}));
 		if (env.VERCEL) waitUntil(refresh);

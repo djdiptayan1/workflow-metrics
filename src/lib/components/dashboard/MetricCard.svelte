@@ -4,6 +4,10 @@
 		value: string;
 		subtitle?: string;
 		trend?: number | null;
+		trendLabel?: string;
+		trendLowerIsBetter?: boolean;
+		trendUnit?: '%' | 'pp';
+		trendNeutral?: boolean;
 		icon?: string;
 		/** Optional Tailwind class for the value (e.g. success rate color). */
 		valueClass?: string;
@@ -20,6 +24,10 @@
 		value,
 		subtitle,
 		trend,
+		trendLabel: comparisonLabel = 'vs previous period',
+		trendLowerIsBetter = false,
+		trendUnit = '%',
+		trendNeutral = false,
 		icon,
 		valueClass,
 		help,
@@ -29,9 +37,9 @@
 	}: Props = $props();
 
 	const trendLabel = $derived(
-		trend == null ? null : trend >= 0 ? `+${trend.toFixed(1)}%` : `${trend.toFixed(1)}%`
+		trend == null ? null : `${trend >= 0 ? '+' : ''}${trend.toFixed(1)}${trendUnit}`
 	);
-	const trendPositive = $derived(trend != null && trend >= 0);
+	const trendPositive = $derived(trend != null && (trendLowerIsBetter ? trend <= 0 : trend >= 0));
 </script>
 
 <div class="bg-card border-border space-y-3 rounded-xl border p-5 {className}">
@@ -85,10 +93,16 @@
 
 	<div class="space-y-1">
 		<p class="text-2xl font-bold {valueClass ?? 'text-foreground'}">{value}</p>
-		<div class="flex items-center gap-2">
+		<div class="flex flex-wrap items-center gap-2">
 			{#if trendLabel}
-				<span class="text-xs font-medium {trendPositive ? 'text-success' : 'text-destructive'}">
-					{trendLabel}
+				<span
+					class="text-xs font-medium {trendNeutral || trend === 0
+						? 'text-muted-foreground'
+						: trendPositive
+							? 'text-success'
+							: 'text-destructive'}"
+				>
+					{trendLabel} <span class="text-muted-foreground font-normal">{comparisonLabel}</span>
 				</span>
 			{/if}
 			{#if subtitle}

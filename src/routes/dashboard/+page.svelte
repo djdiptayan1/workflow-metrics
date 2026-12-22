@@ -8,6 +8,7 @@
 		type DashboardSnapshot
 	} from '$lib/dashboard-refresh';
 	import { goto } from '$app/navigation';
+	import { untrack } from 'svelte';
 	import MetricCard from '$lib/components/dashboard/MetricCard.svelte';
 	import RunHistoryChart from '$lib/components/dashboard/RunHistoryChart.svelte';
 	import DurationChart from '$lib/components/dashboard/DurationChart.svelte';
@@ -31,6 +32,8 @@
 	// Dashboard data for all history available through the GitHub Actions API.
 	let dashboardData = $state<DashboardData | null>(null);
 	let dashboardSnapshotAt = $state<string | null>(null);
+	let dashboardSourceUpdatedAt = $state<string | null>(null);
+	let loadedContext = '';
 	// True only during the initial load (before we have any data to show)
 	let initialLoading = $state(true);
 	// Background observation is bounded independently of source freshness.
@@ -218,6 +221,7 @@
 			signal.throwIfAborted();
 			dashboardData = observed.snapshot.data;
 			dashboardSnapshotAt = observed.snapshot.snapshotAt;
+			dashboardSourceUpdatedAt = observed.snapshot.sourceUpdatedAt ?? null;
 			refreshStatus = observed.status === 'complete' ? 'idle' : observed.status;
 		} catch {
 			if (signal.aborted) return;
@@ -230,12 +234,18 @@
 		const name = data.selectedRepo.name;
 		void retryToken; // dependency only — re-runs this effect when Retry is clicked
 
-		initialLoading = true;
-		refreshStatus = 'idle';
+		const days = data.actionsLookback;
+		const context = `${owner}/${name}/${days}`;
+		const keepVisible = context === loadedContext && untrack(() => dashboardData !== null);
+		initialLoading = !keepVisible;
+		refreshStatus = keepVisible ? 'refreshing' : 'idle';
 		doraRefreshController?.abort();
 		errorMessage = null;
-		dashboardData = null;
-		dashboardSnapshotAt = null;
+		if (!keepVisible) {
+			dashboardData = null;
+			dashboardSnapshotAt = null;
+			dashboardSourceUpdatedAt = null;
+		}
 		loadPhase = 'connecting';
 		progressFetched = 0;
 		progressTotal = 0;
@@ -243,7 +253,6 @@
 
 		const ac = new AbortController();
 		dashboardLoadController = ac;
-		const days = data.actionsLookback;
 		startProgressTimer();
 
 		(async () => {
@@ -261,6 +270,8 @@
 
 				dashboardData = result.data;
 				dashboardSnapshotAt = result.snapshotAt;
+				dashboardSourceUpdatedAt = result.sourceUpdatedAt ?? null;
+				loadedContext = context;
 				initialLoading = false;
 				loadPhase = null;
 				clearProgressTimer();
@@ -269,6 +280,7 @@
 				if (ac.signal.aborted || (e as { name?: string }).name === 'AbortError') return;
 				if (data.selectedRepo.owner !== owner || data.selectedRepo.name !== name) return;
 				errorMessage = e instanceof Error ? e.message : 'Failed to load dashboard data.';
+				refreshStatus = 'failed';
 				initialLoading = false;
 				loadPhase = null;
 				clearProgressTimer();
@@ -332,6 +344,7 @@
 			if (data.selectedRepo.owner !== owner || data.selectedRepo.name !== name) return;
 			dashboardData = result.data;
 			dashboardSnapshotAt = result.snapshotAt;
+			dashboardSourceUpdatedAt = result.sourceUpdatedAt ?? null;
 			await observeRefresh(owner, name, days, result, refreshController.signal);
 		} catch (error) {
 			if (refreshController.signal.aborted) return;
@@ -370,12 +383,22 @@
 
 <div class="space-y-6">
 	<!-- Repo selector + header (always visible) -->
-	<div class="flex items-center justify-between">
+	<div class="flex flex-wrap items-start justify-between gap-4">
 		<div class="space-y-1">
 			<h1 class="text-foreground text-xl font-semibold">{data.selectedRepo.full_name}</h1>
-			<div class="flex items-center gap-2">
+			<div class="flex flex-wrap items-center gap-2">
 				<p class="text-muted-foreground text-sm">GitHub Actions · {timeWindowLabel}</p>
-				{#if refreshStatus !== 'idle'}
+				{#if dashboardSourceUpdatedAt}
+					<time class="text-muted-foreground text-xs" datetime={dashboardSourceUpdatedAt}>
+						Source synced {new Date(dashboardSourceUpdatedAt).toLocaleString()}
+					</time>
+				{/if}
+				{#if dashboardSnapshotAt}
+					<time class="text-muted-foreground text-xs" datetime={dashboardSnapshotAt}>
+						Snapshot calculated {new Date(dashboardSnapshotAt).toLocaleString()}
+					</time>
+				{/if}
+				{#if dashboardData && refreshStatus !== 'idle'}
 					<span
 						class="bg-muted text-muted-foreground inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs"
 						role="status"
@@ -393,7 +416,7 @@
 				{/if}
 			</div>
 		</div>
-		<div class="flex items-center gap-3">
+		<div class="flex max-w-full flex-wrap items-center gap-3">
 			<div class="relative inline-block">
 				<select
 					value={data.selectedRepo.full_name}
@@ -460,7 +483,8 @@
 				Retry
 			</button>
 		</div>
-	{:else if initialLoading || !dashboardData}
+	{/if}
+	{#if initialLoading || (!dashboardData && !errorMessage)}
 		<!-- Loading skeleton -->
 		<div class="flex flex-wrap gap-4">
 			{#each [1, 2, 3, 4, 5] as i (i)}
@@ -536,7 +560,7 @@
 				<span>Loading workflow data…</span>
 			</div>
 		{/if}
-	{:else}
+	{:else if dashboardData}
 		{#if dashboardData.timingDataQuality.excludedRuns > 0}
 			<div
 				class="text-foreground rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm"
@@ -548,12 +572,36 @@
 				{dashboardData.timingDataQuality.excludedRuns === 1 ? 'it' : 'them'}.
 			</div>
 		{/if}
+		{#if dashboardData.comparison}
+			<div class="border-border bg-card rounded-lg border px-4 py-3 text-sm">
+				<p class="text-foreground font-medium">{dashboardData.comparison.label}</p>
+				<p class="text-muted-foreground text-xs">
+					Recent half: {new Date(dashboardData.comparison.current.from).toLocaleString()} – {new Date(
+						dashboardData.comparison.current.to
+					).toLocaleString()}
+					({dashboardData.comparison.current.totalRuns.toLocaleString()} runs). Earlier half:
+					{new Date(dashboardData.comparison.previous.from).toLocaleString()} – {new Date(
+						dashboardData.comparison.previous.to
+					).toLocaleString()}
+					({dashboardData.comparison.previous.totalRuns.toLocaleString()} runs). Totals and rates cover
+					the full selected window; average duration uses its configured sample. Deltas compare equal
+					halves using all valid timing samples. A dash means no measurable baseline.
+				</p>
+			</div>
+		{:else}
+			<p class="text-muted-foreground text-xs">
+				Period comparisons require a bounded 7, 30, or 90-day window.
+			</p>
+		{/if}
 		<!-- Metric cards -->
 		<div class="flex flex-wrap gap-4">
 			<MetricCard
 				class="min-w-[140px] flex-1"
 				title="Total Runs"
 				value={totalRunsLabel}
+				trend={dashboardData.comparison?.delta.totalRunsPercent}
+				trendNeutral
+				trendLabel="recent half vs earlier half"
 				subtitle={timeWindowDescription}
 				help="Total number of workflow runs triggered across {timeWindowDescription}, including success, failure, and cancelled.{dashboardData.totalRunsIsCapped
 					? ' GitHub caps results at 1,000 runs, so the real total may be higher.'
@@ -561,18 +609,32 @@
 				icon={'<svg class="size-4 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>'}
 			/>
 			<MetricCard
-				class="min-w-[140px] flex-1 {successRateBorderColor(dashboardData.successRate)}"
+				class="min-w-[140px] flex-1 {dashboardData.metricPopulation?.executedRuns === 0
+					? ''
+					: successRateBorderColor(dashboardData.successRate)}"
 				title="Success Rate"
-				value="{dashboardData.successRate.toFixed(1)}%"
+				value={dashboardData.metricPopulation?.executedRuns === 0
+					? '—'
+					: `${dashboardData.successRate.toFixed(1)}%`}
+				trend={dashboardData.comparison?.delta.successRatePoints}
+				trendUnit="pp"
+				trendLabel="recent half vs earlier half"
 				subtitle="of runs that executed"
-				valueClass={successRateColor(dashboardData.successRate)}
+				valueClass={dashboardData.metricPopulation?.executedRuns === 0
+					? 'text-muted-foreground'
+					: successRateColor(dashboardData.successRate)}
 				help="Percentage of runs that actually executed (success or failure). Skipped and cancelled runs are excluded so the rate reflects real failures, not condition-not-met skips."
 				icon={'<svg class="size-4 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 5 5L20 7"/></svg>'}
 			/>
 			<MetricCard
 				class="min-w-[140px] flex-1"
 				title="Avg Duration"
-				value={formatDuration(dashboardData.avgDurationMs)}
+				value={dashboardData.metricPopulation?.durationSamples === 0
+					? '—'
+					: formatDuration(dashboardData.avgDurationMs)}
+				trend={dashboardData.comparison?.delta.avgDurationPercent}
+				trendLowerIsBetter
+				trendLabel="recent half vs earlier half"
 				subtitle={dashboardData.averageDurationWindow === 'recent_14_days'
 					? 'last 14 days'
 					: 'last 150 runs'}
@@ -586,6 +648,9 @@
 				class="min-w-[140px] flex-1"
 				title="Build Minutes"
 				value={formatMinutes(dashboardData.totalMinutes30d)}
+				trend={dashboardData.comparison?.delta.totalMinutesPercent}
+				trendLowerIsBetter
+				trendLabel="recent half vs earlier half"
 				subtitle={dashboardData.actionsCostEstimate
 					? `$${dashboardData.actionsCostEstimate.grossCostUsd.toFixed(2)} on-demand estimate`
 					: 'Cost estimate unavailable'}
@@ -597,9 +662,11 @@
 			<MetricCard
 				class="min-w-[140px] flex-1"
 				title="Skip Rate"
-				value="{dashboardData.skipRate.toFixed(1)}%"
-				subtitle="of triggered runs skipped"
-				help="Percentage of workflow runs that were skipped (e.g. condition not met). High skip rates can indicate overly broad triggers or useful conditional logic."
+				value={dashboardData.metricPopulation?.completedRuns === 0
+					? '—'
+					: `${dashboardData.skipRate.toFixed(1)}%`}
+				subtitle="of completed runs skipped or neutral"
+				help="Skipped or neutral conclusions among completed workflow runs. Queued and running workflows are not in the denominator."
 				icon={'<svg class="size-4 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/></svg>'}
 			/>
 		</div>
@@ -609,7 +676,7 @@
 			<div class="space-y-3">
 				<div class="flex items-center gap-2">
 					<p class="text-muted-foreground text-sm font-medium">
-						DORA metrics · {timeWindowLabel}
+						CI delivery proxies · {timeWindowLabel}
 					</p>
 					<button
 						type="button"
@@ -656,16 +723,16 @@
 							class="border-border bg-popover text-popover-foreground pointer-events-none absolute top-1/2 left-full z-10 ml-1.5 w-72 -translate-y-1/2 rounded-md border px-3 py-2 text-xs opacity-0 shadow-md transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
 							role="tooltip"
 						>
-							Four key DevOps Research and Assessment (DORA) metrics that measure delivery
-							performance: how often you ship, how fast changes go live, how often deployments fail,
-							and how quickly you recover from failures.
+							Workflow-based delivery proxies, not verified production deployments or incidents.
+							Recovery pairs failures and successes within the same workflow and branch.
 						</span>
 					</span>
 				</div>
 				{#if !dashboardData.hasDoraWorkflowsSelected}
 					<div class="border-border bg-card rounded-lg border border-dashed p-6 text-center">
 						<p class="text-muted-foreground mb-3 text-sm">
-							Please select production workflows to view accurate DORA metrics.
+							Select delivery workflows to calculate CI-based proxies. Selecting workflows does not
+							verify production outcomes.
 						</p>
 						<button
 							type="button"
@@ -696,28 +763,34 @@
 							title="Deployment Frequency"
 							value="{dashboardData.dora.deploymentFrequency.perWeek.toFixed(1)} / week"
 							subtitle="successful runs"
-							help="How often successful workflow runs complete per week. Higher values indicate more frequent delivery. One of four DORA metrics."
+							help="Successful selected-workflow runs per week. This CI proxy does not verify production deployments."
 							icon={'<svg class="size-4 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/></svg>'}
 						/>
 						<MetricCard
 							class="min-w-[140px] flex-1 border-indigo-500/40 bg-indigo-500/[0.03]"
 							title="Lead Time for Changes"
 							value={formatDuration(dashboardData.dora.leadTimeForChangesMs)}
-							subtitle={dashboardData.dora.leadTimeFromCommit
-								? 'median commit → run end'
-								: 'median trigger → run end'}
+							subtitle={dashboardData.dora.leadTimeBasis === 'mixed'
+								? 'mixed commit/trigger → run end'
+								: dashboardData.dora.leadTimeFromCommit
+									? 'median commit → run end'
+									: 'median trigger → run end'}
 							help="Median time from code commit (or workflow trigger) to run completion. Shorter is better. Shown as commit→end when GitHub provides commit time; otherwise trigger→end."
 							icon={'<svg class="size-4 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>'}
 						/>
 						<MetricCard
-							class="min-w-[140px] flex-1 {failureRateBorderColor(
-								dashboardData.dora.changeFailureRate
-							)}"
+							class="min-w-[140px] flex-1 {dashboardData.dora.executedRuns === 0
+								? ''
+								: failureRateBorderColor(dashboardData.dora.changeFailureRate)}"
 							title="Change Failure Rate"
-							value="{dashboardData.dora.changeFailureRate.toFixed(1)}%"
+							value={dashboardData.dora.executedRuns === 0
+								? '—'
+								: `${dashboardData.dora.changeFailureRate.toFixed(1)}%`}
 							subtitle="of completed runs"
-							valueClass={failureRateColor(dashboardData.dora.changeFailureRate)}
-							help="Percentage of completed runs that failed (excluding cancelled/skipped). Lower is better. DORA elite teams typically keep this under 15%."
+							valueClass={dashboardData.dora.executedRuns === 0
+								? 'text-muted-foreground'
+								: failureRateColor(dashboardData.dora.changeFailureRate)}
+							help="Failed terminal runs among successful or failed runs, excluding cancelled, neutral, skipped and pending runs. This is a CI proxy, not a production incident rate."
 							icon={'<svg class="size-4 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6m0-6 6 6"/></svg>'}
 						/>
 						<MetricCard
@@ -726,8 +799,8 @@
 							value={formatDuration(dashboardData.dora.meanTimeToRecoveryMs)}
 							subtitle={dashboardData.dora.meanTimeToRecoveryMs != null
 								? 'avg time to next success after failure'
-								: 'no failures'}
-							help="Average time from a failed run finishing until the next successful run completes. Shorter is better. Shown only when there are failures followed by a success."
+								: 'no observed recovery pairs'}
+							help="Average time from the first failure in an episode to the next success in the same workflow and branch. Unresolved episodes have no measured recovery time."
 							icon={'<svg class="size-4 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>'}
 						/>
 					</div>
@@ -735,6 +808,11 @@
 			</div>
 		{/if}
 
+		{#if dashboardData.workflowFileCommitsStatus === 'unavailable'}
+			<p class="text-muted-foreground text-xs" role="status">
+				Workflow change markers are unavailable. Run metrics remain available.
+			</p>
+		{/if}
 		<!-- Charts row -->
 		<div class="grid grid-cols-1 gap-4 lg:grid-cols-5">
 			<div class="lg:col-span-3">
@@ -861,7 +939,9 @@
 								<p class="text-sm font-semibold text-amber-500">
 									{dashboardData.dora.changeFailureRate.toFixed(1)}%
 								</p>
-								<p class="text-muted-foreground text-xs">Exceeds 15% DORA elite threshold</p>
+								<p class="text-muted-foreground text-xs">
+									Selected workflows · CI failure proxy, not an industry deployment benchmark
+								</p>
 							</div>
 						{/if}
 

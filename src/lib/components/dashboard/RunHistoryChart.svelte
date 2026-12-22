@@ -15,18 +15,19 @@
 
 	// Hover state: index into data for tooltip
 	let hoveredIndex = $state<number | null>(null);
+	let tableOpen = $state(false);
 	let chartRef = $state<HTMLDivElement | null>(null);
 	let tooltipRef = $state<HTMLDivElement | null>(null);
 	let tooltipLeftPx = $state(0);
 
-	// Simple SVG chart - no external chart library needed for MVP
+	// Stacked daily counts, with exact values in the inspector and table.
 	const width = 600;
 	const height = 160;
 	const padding = { top: 16, right: 16, bottom: 24, left: 32 };
 	const chartWidth = $derived(width - padding.left - padding.right);
 	const chartHeight = $derived(height - padding.top - padding.bottom);
 
-	const maxTotal = $derived(Math.max(...data.map((d) => d.total), 1));
+	const maxTotal = $derived(data.reduce((max, point) => Math.max(max, point.total), 1));
 
 	function x(i: number) {
 		return padding.left + (i / Math.max(data.length - 1, 1)) * chartWidth;
@@ -35,17 +36,15 @@
 		return padding.top + chartHeight - (val / maxTotal) * chartHeight;
 	}
 
-	// Stacked: failure at bottom, skipped in middle, success on top (drawn last)
+	// Failure at bottom; skipped, cancelled and pending/other in the middle; success on top.
 	const failurePath = $derived(
 		data.map((d, i) => `${i === 0 ? 'M' : 'L'} ${x(i)} ${y(d.failure)}`).join(' ')
 	);
 	const skippedPath = $derived(
-		data.map((d, i) => `${i === 0 ? 'M' : 'L'} ${x(i)} ${y(d.failure + d.skipped)}`).join(' ')
+		data.map((d, i) => `${i === 0 ? 'M' : 'L'} ${x(i)} ${y(d.total - d.success)}`).join(' ')
 	);
 	const successPath = $derived(
-		data
-			.map((d, i) => `${i === 0 ? 'M' : 'L'} ${x(i)} ${y(d.failure + d.skipped + d.success)}`)
-			.join(' ')
+		data.map((d, i) => `${i === 0 ? 'M' : 'L'} ${x(i)} ${y(d.total)}`).join(' ')
 	);
 	// Reversed paths for stacked band fills — all 'L' so they continue from the forward path
 	const failurePathReversed = $derived(
@@ -61,7 +60,7 @@
 			.map((_, i) => {
 				const j = data.length - 1 - i;
 				const d = data[j];
-				return `L ${x(j)} ${y(d.failure + d.skipped)}`;
+				return `L ${x(j)} ${y(d.total - d.success)}`;
 			})
 			.join(' ')
 	);
@@ -71,7 +70,11 @@
 		data
 			.filter((_, i) => i % Math.ceil(data.length / 7) === 0 || i === data.length - 1)
 			.map((d) => ({
-				date: new Date(d.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+				date: new Date(d.date).toLocaleDateString('en-US', {
+					month: 'short',
+					day: 'numeric',
+					timeZone: 'UTC'
+				}),
 				x: x(data.indexOf(d))
 			}))
 	);
@@ -128,6 +131,7 @@
 
 	function formatDate(dateStr: string) {
 		return new Date(dateStr).toLocaleDateString('en-US', {
+			timeZone: 'UTC',
 			weekday: 'short',
 			month: 'short',
 			day: 'numeric',
@@ -142,17 +146,17 @@
 		const containerWidth = chartRef.getBoundingClientRect().width;
 		const tooltipWidth = tooltipRef.getBoundingClientRect().width;
 		const targetX = (hoveredX / width) * containerWidth;
-		tooltipLeftPx = Math.min(
-			Math.max(targetX - tooltipWidth / 2, 4),
-			containerWidth - tooltipWidth - 4
+		tooltipLeftPx = Math.max(
+			4,
+			Math.min(targetX - tooltipWidth / 2, containerWidth - tooltipWidth - 4)
 		);
 	});
 </script>
 
 <div class="bg-card border-border space-y-4 rounded-xl border p-5">
-	<div class="flex items-center justify-between">
+	<div class="flex flex-wrap items-center justify-between gap-3">
 		<h2 class="text-foreground text-sm font-semibold">Run History · {windowLabel}</h2>
-		<div class="text-muted-foreground flex items-center gap-4 text-xs">
+		<div class="text-muted-foreground flex flex-wrap items-center gap-4 text-xs">
 			<span class="flex items-center gap-1.5">
 				<span class="bg-success inline-block size-2 rounded-full"></span> Success
 			</span>
@@ -160,7 +164,7 @@
 				<span class="bg-destructive inline-block size-2 rounded-full"></span> Failure
 			</span>
 			<span class="flex items-center gap-1.5">
-				<span class="bg-muted-foreground inline-block size-2 rounded-full"></span> Skipped
+				<span class="bg-muted-foreground inline-block size-2 rounded-full"></span> Other outcomes
 			</span>
 			{#if commits.length > 0}
 				<span class="flex items-center gap-1.5" title="Commits that changed .github/workflows">
@@ -183,9 +187,14 @@
 			onmousemove={handleChartMouseMove}
 			onmouseleave={handleChartMouseLeave}
 			role="img"
-			aria-label="Run history chart. Hover over the chart to see daily counts."
+			aria-label="Run history chart. Daily counts and workflow changes are available in the inspector and data table below."
 		>
-			<svg viewBox="0 0 {width} {height}" class="block w-full" preserveAspectRatio="none">
+			<svg
+				viewBox="0 0 {width} {height}"
+				class="block min-h-40 w-full"
+				role="img"
+				aria-label="Daily workflow runs: failure, other outcomes and success stacked areas; dashed markers show workflow file changes."
+			>
 				<defs>
 					<linearGradient id="run-history-success" x1="0" x2="0" y1="0" y2="1">
 						<stop offset="0%" stop-color="var(--color-success)" stop-opacity="0.4" />
@@ -196,8 +205,8 @@
 						<stop offset="100%" stop-color="var(--color-destructive)" stop-opacity="0" />
 					</linearGradient>
 					<linearGradient id="run-history-skipped" x1="0" x2="0" y1="0" y2="1">
-						<stop offset="0%" stop-color="hsl(var(--muted-foreground))" stop-opacity="0.4" />
-						<stop offset="100%" stop-color="hsl(var(--muted-foreground))" stop-opacity="0" />
+						<stop offset="0%" stop-color="var(--color-muted-foreground)" stop-opacity="0.4" />
+						<stop offset="100%" stop-color="var(--color-muted-foreground)" stop-opacity="0" />
 					</linearGradient>
 				</defs>
 				<!-- Grid lines -->
@@ -214,7 +223,7 @@
 					/>
 				{/each}
 
-				<!-- Stacked areas: failure (bottom), skipped band, success band (top) -->
+				<!-- Middle band includes every outcome other than success and failure. -->
 				<path
 					d="{failurePath} L {x(data.length - 1)} {y(0)} L {x(0)} {y(0)} Z"
 					fill="url(#run-history-failure)"
@@ -223,7 +232,7 @@
 				<path d="{successPath} {skippedPathReversed} Z" fill="url(#run-history-success)" />
 				<!-- Lines drawn in stacking order; success last so it renders on top -->
 				<path d={failurePath} fill="none" stroke="var(--color-destructive)" stroke-width="2" />
-				<path d={skippedPath} fill="none" stroke="hsl(var(--muted-foreground))" stroke-width="2" />
+				<path d={skippedPath} fill="none" stroke="var(--color-muted-foreground)" stroke-width="2" />
 				<path d={successPath} fill="none" stroke="var(--color-success)" stroke-width="2" />
 
 				<!-- Commit markers (workflow file changes): dashed vertical line so it’s clearly visible -->
@@ -273,7 +282,7 @@
 			{#if hoveredPoint && chartRef}
 				<div
 					bind:this={tooltipRef}
-					class="border-border bg-card pointer-events-none absolute top-0 left-0 z-10 rounded-lg border px-3 py-2 text-xs shadow-lg"
+					class="border-border bg-card pointer-events-none absolute top-0 left-0 z-10 max-w-full rounded-lg border px-3 py-2 text-xs break-words shadow-lg"
 					style="
 						left: {tooltipLeftPx}px;
 						transform: translateY(calc(-100% - 8px));
@@ -301,6 +310,13 @@
 								Cancelled: {hoveredPoint.cancelled}
 							</span>
 						{/if}
+						<span class="col-span-2"
+							>Pending / other: {hoveredPoint.total -
+								hoveredPoint.success -
+								hoveredPoint.failure -
+								hoveredPoint.skipped -
+								hoveredPoint.cancelled}</span
+						>
 						<span class="border-border text-foreground col-span-2 mt-0.5 border-t pt-1 font-medium">
 							Total: {hoveredPoint.total} run{hoveredPoint.total !== 1 ? 's' : ''}
 						</span>
@@ -319,5 +335,67 @@
 				</div>
 			{/if}
 		</div>
+		<label class="text-muted-foreground block space-y-2 text-xs"
+			>Inspect UTC day (arrow keys or touch)
+			<input
+				type="range"
+				min="0"
+				max={data.length - 1}
+				step="1"
+				value={hoveredIndex ?? 0}
+				oninput={(event) => (hoveredIndex = event.currentTarget.valueAsNumber)}
+				class="accent-primary block min-h-8 w-full"
+				aria-valuetext={hoveredPoint
+					? `${hoveredPoint.date}: ${hoveredPoint.total} runs, ${hoveredPoint.failure} failures`
+					: data[0].date}
+			/>
+		</label>
+		{#if hoveredPoint}<p class="text-foreground text-xs" aria-live="polite">
+				{formatDate(hoveredPoint.date)} · {hoveredPoint.success} success · {hoveredPoint.failure} failure
+				· {hoveredPoint.skipped} skipped · {hoveredPoint.cancelled} cancelled · {hoveredPoint.total -
+					hoveredPoint.success -
+					hoveredPoint.failure -
+					hoveredPoint.skipped -
+					hoveredPoint.cancelled} pending / other · {hoveredPoint.total} total
+			</p>{/if}
+		<details bind:open={tableOpen} class="text-muted-foreground text-xs">
+			<summary class="cursor-pointer py-2"
+				>Daily counts and workflow changes ({data.length} UTC days, no sampling)</summary
+			>
+			{#if tableOpen}<div class="max-h-80 overflow-auto">
+					<table class="w-full text-left">
+						<caption class="sr-only"
+							>Daily workflow run counts and workflow file changes in UTC</caption
+						><thead
+							><tr
+								><th class="p-2">Date</th><th class="p-2">Success</th><th class="p-2">Failure</th
+								><th class="p-2">Skipped</th><th class="p-2">Cancelled</th><th class="p-2"
+									>Pending / other</th
+								><th class="p-2">Total</th><th class="p-2">Workflow changes</th></tr
+							></thead
+						><tbody
+							>{#each data as point (point.date)}<tr
+									><td class="p-2 whitespace-nowrap">{point.date}</td><td class="p-2"
+										>{point.success}</td
+									><td class="p-2">{point.failure}</td><td class="p-2">{point.skipped}</td><td
+										class="p-2">{point.cancelled}</td
+									><td class="p-2"
+										>{point.total -
+											point.success -
+											point.failure -
+											point.skipped -
+											point.cancelled}</td
+									><td class="p-2">{point.total}</td><td class="p-2"
+										>{#each commitMarkers.find((marker) => marker.date === point.date)?.commits ?? [] as commit, index (keyWithIndex('table-commit', commit.sha, index))}<p
+												class="break-words"
+											>
+												{commit.sha} — {commit.message}
+											</p>{/each}</td
+									></tr
+								>{/each}</tbody
+						>
+					</table>
+				</div>{/if}
+		</details>
 	{/if}
 </div>

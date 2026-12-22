@@ -1,18 +1,55 @@
+/** Zero samples mean unavailable, not an observed zero rate or duration. */
+export interface MetricPopulation {
+	executedRuns: number;
+	/** Denominator for skip rate, including skipped, neutral and cancelled outcomes. */
+	completedRuns?: number;
+	/** Samples in the configured average-duration window. */
+	durationSamples: number;
+	/** Samples across the selected history used for P50/P95. */
+	percentileSamples?: number;
+}
+
+export interface PeriodMetrics {
+	/** Inclusive start and exclusive end of the observation interval. */
+	from: string;
+	to: string;
+	totalRuns: number;
+	executedRuns: number;
+	successRate: number | null;
+	avgDurationMs: number | null;
+	totalMinutes: number;
+}
+
+export interface PeriodComparison {
+	basis: 'selected-window-halves';
+	coverage: 'available-window';
+	label: string;
+	current: PeriodMetrics;
+	previous: PeriodMetrics;
+	delta: {
+		totalRunsPercent: number | null;
+		successRatePoints: number | null;
+		avgDurationPercent: number | null;
+		totalMinutesPercent: number | null;
+	};
+}
+
 export interface WorkflowMetrics {
 	workflowId: number;
 	workflowName: string;
 	workflowPath: string;
+	metricPopulation?: MetricPopulation;
 	totalRuns: number;
 	successCount: number;
 	failureCount: number;
 	cancelledCount: number;
-	/** Runs that completed with conclusion 'skipped' (e.g. condition not met). Not counted as failures. */
+	/** Skipped and neutral completed runs. Not counted as failures. */
 	skippedCount: number;
 	/** Success rate among runs that executed: success / (success + failure). 0–100. */
 	successRate: number;
 	/** Failure rate among runs that executed: failure / (success + failure). 0–100. */
 	failureRate: number;
-	/** Skip rate: skipped / total runs (0–100). */
+	/** Skip rate: skipped or neutral / completed runs (0–100). */
 	skipRate: number;
 	avgDurationMs: number;
 	p50DurationMs: number;
@@ -61,6 +98,12 @@ export interface JobBreakdown {
 
 /** DORA metrics (Deployment Frequency, Lead Time, CFR, MTTR) for the dashboard. */
 export interface DoraMetrics {
+	/** These are CI workflow proxies, not observed deployments or production incidents. */
+	basis?: 'ci-workflow-proxy';
+	executedRuns?: number;
+	leadTimeSamples?: number;
+	leadTimeBasis?: 'commit' | 'trigger' | 'mixed' | 'unavailable';
+	recoveryEpisodes?: number;
 	/** Successful runs per week (and per day) over the window. */
 	deploymentFrequency: { perWeek: number; perDay: number };
 	/** Median time from commit (or trigger) to run end; null if no data. */
@@ -69,7 +112,7 @@ export interface DoraMetrics {
 	leadTimeFromCommit: boolean;
 	/** Change failure rate 0–100 (failures / (successes + failures)); exclude cancelled/skipped. */
 	changeFailureRate: number;
-	/** Mean time from failure completion to next success; null if no failure→success pairs. */
+	/** Mean first-failure → next-success time per workflow and branch episode; null without pairs. */
 	meanTimeToRecoveryMs: number | null;
 }
 
@@ -165,6 +208,10 @@ export interface StepBreakdown {
 export type AverageDurationWindow = 'recent_150' | 'recent_14_days';
 
 export interface DashboardData {
+	analyticsVersion?: 2;
+	metricPopulation?: MetricPopulation;
+	comparison?: PeriodComparison;
+	workflowFileCommitsStatus?: 'complete' | 'unavailable';
 	owner: string;
 	repo: string;
 	totalRuns: number;
@@ -199,9 +246,9 @@ export interface DashboardData {
 	wastedMinutes: number;
 	/** Branch that consumed the most minutes, if any. */
 	topBranchByMinutes: { branch: string; minutes: number } | null;
-	/** Total runs that completed with conclusion 'skipped' in the window. */
+	/** Total completed runs with skipped or neutral conclusions in the window. */
 	totalSkipped: number;
-	/** Skip rate: skipped / completed runs (0–100). */
+	/** Skip rate: skipped or neutral / completed runs (0–100). */
 	skipRate: number;
 	/** Workflow IDs selected for DORA metrics calculation. Empty array means no selection made. */
 	doraWorkflowIds: number[];
@@ -226,11 +273,13 @@ export interface RecentRun {
 }
 
 export interface WorkflowDetailData {
+	analyticsVersion?: 2;
 	workflowId: number;
 	workflowName: string;
 	workflowPath: string;
 	metrics: WorkflowMetrics;
 	durationTrend: DurationDataPoint[];
+	durationTrendOriginalCount?: number;
 	runHistory: RunDataPoint[];
 	jobBreakdown: JobBreakdown[];
 	recentRuns: RecentRun[];

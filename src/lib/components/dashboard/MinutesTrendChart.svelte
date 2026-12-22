@@ -6,124 +6,86 @@
 		data,
 		title = 'Minutes Consumed',
 		subtitle = ''
-	}: {
-		data: MinutesDataPoint[];
-		title?: string;
-		subtitle?: string;
-	} = $props();
-
-	const CHART_HEIGHT = 120;
-
-	const maxMinutes = $derived(Math.max(...data.map((d) => d.minutes), 1));
-
-	function formatDate(dateStr: string): string {
-		const d = new Date(dateStr + 'T00:00:00');
-		return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+	}: { data: MinutesDataPoint[]; title?: string; subtitle?: string } = $props();
+	const maxMinutes = $derived(data.reduce((max, point) => Math.max(max, point.minutes), 1));
+	const totalMinutes = $derived(data.reduce((sum, point) => sum + point.minutes, 0));
+	let selected = $state(0);
+	let tableOpen = $state(false);
+	const active = $derived(data[Math.min(selected, data.length - 1)]);
+	function formatDate(date: string) {
+		return new Date(`${date}T00:00:00`).toLocaleDateString('en-US', {
+			month: 'short',
+			day: 'numeric',
+			year: 'numeric'
+		});
 	}
-
-	// Keep long all-history charts readable with roughly twelve labels.
-	function showLabel(index: number, total: number): boolean {
-		if (total <= 12) return true;
-		const interval = Math.ceil((total - 1) / 11);
-		return index % interval === 0 || index === total - 1;
-	}
-
-	// Tooltip
-	let hoveredIndex = $state<number | null>(null);
-	let tooltipX = $state(0);
-	let chartRef = $state<HTMLDivElement | null>(null);
-
-	function onBarEnter(index: number, e: MouseEvent) {
-		hoveredIndex = index;
-		if (chartRef) {
-			const rect = chartRef.getBoundingClientRect();
-			tooltipX = e.clientX - rect.left;
-		}
-	}
-
-	function onBarLeave() {
-		hoveredIndex = null;
-	}
-
-	const hoveredPoint = $derived(hoveredIndex !== null ? data[hoveredIndex] : null);
-	const totalMinutes = $derived(data.reduce((sum, d) => sum + d.minutes, 0));
 </script>
 
 <div class="bg-card border-border space-y-4 rounded-xl border p-5">
-	<div class="flex items-start justify-between">
+	<div class="flex flex-wrap items-start justify-between gap-2">
 		<div>
 			<h2 class="text-foreground text-sm font-semibold">{title}</h2>
-			{#if subtitle}
-				<p class="text-muted-foreground mt-0.5 text-xs">{subtitle}</p>
-			{/if}
+			{#if subtitle}<p class="text-muted-foreground mt-0.5 text-xs">{subtitle}</p>{/if}
 		</div>
 		<span class="text-muted-foreground text-xs tabular-nums"
 			>{formatMinutes(totalMinutes)} total</span
 		>
 	</div>
-
-	{#if data.length === 0 || totalMinutes === 0}
-		<div
-			class="text-muted-foreground flex items-center justify-center text-sm"
-			style="height: {CHART_HEIGHT + 20}px;"
-		>
-			No data available
-		</div>
+	{#if data.length === 0}
+		<p class="text-muted-foreground py-12 text-center text-sm">No data available</p>
 	{:else}
-		<div class="relative" bind:this={chartRef}>
-			<!-- Tooltip -->
-			{#if hoveredPoint}
-				<div
-					class="border-border bg-popover text-popover-foreground pointer-events-none absolute -top-1 z-10 -translate-x-1/2 rounded-md border px-2.5 py-1.5 text-xs whitespace-nowrap shadow-md"
-					style="left: {tooltipX}px;"
-				>
-					<p class="font-medium">{formatDate(hoveredPoint.date)}</p>
-					<p class="text-muted-foreground">{formatMinutes(hoveredPoint.minutes)}</p>
-				</div>
-			{/if}
-
-			<!-- Bar chart -->
-			<div
-				class="flex w-full items-end"
-				style="height: {CHART_HEIGHT}px;"
-				role="img"
-				aria-label={title}
+		<svg
+			viewBox="0 0 600 160"
+			class="block min-h-32 w-full"
+			role="img"
+			aria-label={`${title}: ${formatMinutes(totalMinutes)} across ${data.length} days, no sampling. Inspect exact values below.`}
+		>
+			{#each data as point, index (point.date)}<rect
+					x={(index * 600) / data.length}
+					y={128 - (point.minutes / maxMinutes) * 120}
+					width={Math.max(600 / data.length - 1, 0.5)}
+					height={(point.minutes / maxMinutes) * 120}
+					fill="var(--color-primary)"
+					opacity={selected === index ? 1 : 0.65}
+					><title>{formatDate(point.date)}: {formatMinutes(point.minutes)}</title></rect
+				>{/each}
+			<text x="0" y="154" class="fill-muted-foreground" font-size="11"
+				>{formatDate(data[0].date)}</text
+			><text x="600" y="154" text-anchor="end" class="fill-muted-foreground" font-size="11"
+				>{formatDate(data[data.length - 1].date)}</text
 			>
-				{#each data as point, i (point.date)}
-					<!-- svelte-ignore a11y_no_static_element_interactions -->
-					<div
-						class="flex flex-1 cursor-pointer flex-col justify-end"
-						style="height: 100%;"
-						onmouseenter={(e) => onBarEnter(i, e)}
-						onmouseleave={onBarLeave}
-					>
-						<div
-							class="bg-primary w-full rounded-t-sm transition-all duration-150"
-							class:opacity-100={hoveredIndex === null || hoveredIndex === i}
-							class:opacity-40={hoveredIndex !== null && hoveredIndex !== i}
-							style="height: {point.minutes > 0
-								? Math.max((point.minutes / maxMinutes) * CHART_HEIGHT, 2)
-								: 0}px;"
-						></div>
-					</div>
-				{/each}
-			</div>
-
-			<!-- X-axis labels -->
-			<div class="mt-1.5 flex w-full" aria-hidden="true">
-				{#each data as point, i (point.date)}
-					<div class="flex flex-1 justify-center">
-						{#if showLabel(i, data.length)}
-							<span class="text-muted-foreground text-[10px] whitespace-nowrap">
-								{new Date(point.date + 'T00:00:00').toLocaleDateString('en-US', {
-									month: 'short',
-									day: 'numeric'
-								})}
-							</span>
-						{/if}
-					</div>
-				{/each}
-			</div>
-		</div>
+		</svg>
+		<label class="text-muted-foreground block space-y-2 text-xs"
+			>Inspect day (arrow keys or touch)<input
+				type="range"
+				min="0"
+				max={data.length - 1}
+				step="1"
+				bind:value={selected}
+				class="accent-primary block min-h-8 w-full"
+				aria-valuetext={active
+					? `${formatDate(active.date)}: ${formatMinutes(active.minutes)}`
+					: ''}
+			/></label
+		>
+		{#if active}<p class="text-foreground text-xs" aria-live="polite">
+				{formatDate(active.date)} · {formatMinutes(active.minutes)}
+			</p>{/if}
+		<details bind:open={tableOpen} class="text-muted-foreground text-xs">
+			<summary class="cursor-pointer py-2">Daily minutes ({data.length} days, no sampling)</summary
+			>{#if tableOpen}<div class="max-h-80 overflow-auto">
+					<table class="w-full text-left">
+						<caption class="sr-only">Daily raw build minutes</caption><thead
+							><tr><th class="p-2">Date</th><th class="p-2">Raw minutes</th></tr></thead
+						><tbody
+							>{#each data as point (point.date)}<tr
+									><td class="p-2">{formatDate(point.date)}</td><td class="p-2"
+										>{formatMinutes(point.minutes)}</td
+									></tr
+								>{/each}</tbody
+						>
+					</table>
+				</div>{/if}
+		</details>
 	{/if}
 </div>

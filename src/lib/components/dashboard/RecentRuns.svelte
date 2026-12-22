@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { RecentRun } from '$lib/types/metrics';
+	import { runPagination } from './run-pagination';
 	import { formatDuration, formatRelativeTime, statusLabel, conclusionColor } from '$lib/utils';
 
 	const PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
@@ -24,27 +25,48 @@
 
 	let pageSize = $state(20);
 	let page = $state(1);
-	let serverRuns = $state<RecentRun[]>([]);
-	let serverTotal = $state(0);
+	let result = $state<{ items: RecentRun[]; total: number; page: number; pageSize: number } | null>(
+		null
+	);
+	let requestContext = '';
 	let loading = $state(false);
 	let loadError = $state<string | null>(null);
+	let retry = $state(0);
 
-	const totalItems = $derived(serverPagination ? serverTotal : runs.length);
-	const totalPages = $derived(Math.max(1, Math.ceil(totalItems / pageSize)));
-	const clampedPage = $derived(Math.min(page, totalPages));
+	const totalItems = $derived(serverPagination ? (result?.total ?? 0) : runs.length);
+	const displayedPageSize = $derived(serverPagination ? (result?.pageSize ?? pageSize) : pageSize);
+	const clientPage = $derived(runPagination(page, pageSize, runs.length, 0).page);
 	const paginatedRuns = $derived(
-		serverPagination ? serverRuns : runs.slice((clampedPage - 1) * pageSize, clampedPage * pageSize)
+		serverPagination
+			? (result?.items ?? [])
+			: runs.slice((clientPage - 1) * pageSize, clientPage * pageSize)
 	);
-	const startItem = $derived(totalItems === 0 ? 0 : (clampedPage - 1) * pageSize + 1);
-	const endItem = $derived(Math.min(clampedPage * pageSize, totalItems));
+	const pagination = $derived(
+		runPagination(
+			serverPagination ? (result?.page ?? 1) : page,
+			displayedPageSize,
+			totalItems,
+			paginatedRuns.length
+		)
+	);
+	const { totalPages, startItem, endItem } = $derived(pagination);
+	const clampedPage = $derived(pagination.page);
 
 	$effect(() => {
-		if (page > totalPages) page = totalPages;
-	});
-
-	$effect(() => {
-		if (!serverPagination) return;
+		const context = JSON.stringify([owner, repo, lookback, workflowId, serverPagination]);
+		if (context !== requestContext) {
+			requestContext = context;
+			page = 1;
+			result = null;
+		}
+		if (!serverPagination) {
+			loading = false;
+			loadError = null;
+			return;
+		}
 		void refreshKey;
+		void runs;
+		void retry;
 		const requestedPage = page;
 		const requestedPageSize = pageSize;
 		const controller = new AbortController();
@@ -63,13 +85,24 @@
 					pageSize: number;
 				};
 			})
-			.then((result) => {
+			.then((next) => {
 				if (controller.signal.aborted) return;
-				serverRuns = result.items;
-				serverTotal = result.total;
+				const nextPage = runPagination(
+					next.page,
+					next.pageSize,
+					next.total,
+					next.items.length
+				).page;
+				if (nextPage !== next.page) {
+					page = nextPage;
+					return;
+				}
+				page = next.page;
+				pageSize = next.pageSize;
+				result = next;
 			})
 			.catch((cause) => {
-				if (cause instanceof DOMException && cause.name === 'AbortError') return;
+				if (controller.signal.aborted) return;
 				loadError = cause instanceof Error ? cause.message : 'Could not load workflow runs.';
 			})
 			.finally(() => {
@@ -80,11 +113,10 @@
 
 	function setPageSize(size: number) {
 		pageSize = size;
-		page = 1;
 	}
 </script>
 
-<div class="bg-card border-border overflow-hidden rounded-xl border">
+<div class="bg-card border-border overflow-hidden rounded-xl border" aria-busy={loading}>
 	<div class="border-border flex flex-wrap items-center justify-between gap-3 border-b p-5">
 		<h2 class="text-foreground text-sm font-semibold">Recent Runs</h2>
 		{#if totalItems > 0}
@@ -102,6 +134,8 @@
 								? 'bg-background text-foreground shadow-sm'
 								: 'text-muted-foreground hover:text-foreground hover:bg-muted/50'}"
 							onclick={() => setPageSize(size)}
+							aria-pressed={pageSize === size}
+							disabled={loading}
 						>
 							{size}
 						</button>
@@ -112,13 +146,22 @@
 		{/if}
 	</div>
 
+	{#if loading && paginatedRuns.length > 0}
+		<p class="text-muted-foreground px-5 pt-3 text-xs" role="status">Updating runs…</p>
+	{/if}
 	{#if loading && paginatedRuns.length === 0}
-		<div class="text-muted-foreground flex h-24 items-center justify-center text-sm">
+		<div class="text-muted-foreground flex h-24 items-center justify-center text-sm" role="status">
 			Loading runs…
 		</div>
 	{:else if loadError}
-		<div class="text-destructive flex h-24 items-center justify-center px-5 text-sm" role="alert">
+		<div
+			class="text-destructive flex flex-wrap items-center justify-center gap-3 px-5 py-6 text-sm"
+			role="alert"
+		>
 			{loadError}
+			<button type="button" class="text-primary underline" onclick={() => retry++}
+				>Retry loading runs</button
+			>
 		</div>
 	{:else if totalItems === 0}
 		<div class="text-muted-foreground flex h-24 items-center justify-center text-sm">
@@ -148,7 +191,7 @@
 							<td class="px-5 py-3">
 								<div class="flex items-center gap-2">
 									<a
-										href={`/dashboard/workflow/${run.workflowId}?owner=${owner}&repo=${repo}`}
+										href={`/dashboard/workflow/${run.workflowId}?owner=${encodeURIComponent(owner)}&repo=${encodeURIComponent(repo)}`}
 										class="text-foreground hover:text-primary max-w-48 truncate font-medium transition-colors"
 										title={run.workflowName}
 									>
@@ -253,7 +296,7 @@
 		</div>
 
 		<!-- Pagination -->
-		{#if totalItems > pageSize}
+		{#if totalItems > 0}
 			<div
 				class="border-border flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3"
 			>
@@ -264,7 +307,7 @@
 					<button
 						type="button"
 						class="border-border bg-background text-foreground hover:bg-muted/50 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50"
-						disabled={clampedPage <= 1}
+						disabled={loading || clampedPage <= 1}
 						onclick={() => (page = clampedPage - 1)}
 						aria-label="Previous page"
 					>
@@ -276,7 +319,7 @@
 					<button
 						type="button"
 						class="border-border bg-background text-foreground hover:bg-muted/50 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50"
-						disabled={clampedPage >= totalPages}
+						disabled={loading || clampedPage >= totalPages}
 						onclick={() => (page = clampedPage + 1)}
 						aria-label="Next page"
 					>
